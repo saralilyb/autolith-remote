@@ -63,6 +63,14 @@ struct ChatTextSizeControls: View {
 /// A settings picker for the chat text size.
 struct ChatTextSizePicker: View {
     @AppStorage(ChatTextSize.storageKey) private var stored = ChatTextSize.followsSystem
+    @Environment(\.dynamicTypeSize) private var system
+
+    /// Settings rows ignore a dynamic type override, so the preview sizes its font itself.
+    private var previewFont: Font {
+        let size = ChatTextSize.sizes.indices.contains(stored) ? ChatTextSize.sizes[stored] : system
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(size))
+        return Font(UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits))
+    }
 
     var body: some View {
         Picker("Text size", selection: $stored) {
@@ -72,7 +80,7 @@ struct ChatTextSizePicker: View {
             }
         }
         Text("The quick brown fox jumps over the lazy dog.")
-            .chatTextSize(stored)
+            .font(previewFont)
             .foregroundStyle(.secondary)
     }
 }

@@ -40,80 +40,83 @@ struct SessionComposer: View {
             if !photos.isEmpty {
                 ComposerPhotoStrip(photos: $photos)
             }
+            // The field takes the full width; attach and send sit in the control row below,
+            // which the model and permission pickers already occupy.
+            PromptEditor(text: binding, selection: $selection, lisp: lisp, editRevision: editRevision, send: { send($0) }, complete: { text, caret in
+                guard let context = ComposerContext(text: text, caret: caret.location),
+                      let item = connection.completions.filter({ $0.name.lowercased().hasPrefix(context.prefix.lowercased()) })
+                        .sorted(by: { $0.name < $1.name }).first else { return nil }
+                return replacement(item, text: text, context: context)
+            })
+            .frame(maxWidth: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 24))
+            .overlay(alignment: .topLeading) {
+                if draft.isEmpty {
+                    Text("Message or (Lisp expression)").foregroundStyle(.secondary)
+                        .lineLimit(1).padding(.horizontal, 13).padding(.top, 12)
+                        .allowsHitTesting(false)
+                }
+            }
+            .modifier(ComposerInputGlass())
             ComposerGlassGroup {
-                HStack(alignment: .bottom, spacing: 8) {
+                HStack(spacing: 10) {
                     ComposerPhotoButton(photos: $photos, enabled: !lisp && session.isRunning && connection.online)
-                    PromptEditor(text: binding, selection: $selection, lisp: lisp, editRevision: editRevision, send: { send($0) }, complete: { text, caret in
-                        guard let context = ComposerContext(text: text, caret: caret.location),
-                              let item = connection.completions.filter({ $0.name.lowercased().hasPrefix(context.prefix.lowercased()) })
-                                .sorted(by: { $0.name < $1.name }).first else { return nil }
-                        return replacement(item, text: text, context: context)
-                    })
-                    .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 24))
-                    .overlay(alignment: .topLeading) {
-                        if draft.isEmpty {
-                            Text("Message or (Lisp expression)").foregroundStyle(.secondary)
-                                .lineLimit(1).padding(.horizontal, 13).padding(.top, 12)
-                                .allowsHitTesting(false)
+                    HStack(spacing: 12) {
+                        Button { pickingModel = true } label: {
+                            HStack(spacing: 4) {
+                                Text(ComposerLabels.model(session.model)).lineLimit(1).truncationMode(.middle)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }.frame(minHeight: 44).contentShape(Rectangle())
                         }
+                        .accessibilityLabel("Model, \(session.model)")
+                        .accessibilityIdentifier("composer-model")
+                        Spacer(minLength: 0)
+                        Menu {
+                            ForEach(PermissionMode.allCases) { mode in
+                                Button {
+                                    Task { _ = await connection.selectPermissions(mode, session: session) }
+                                } label: {
+                                    if mode == session.permissionMode { Label(mode.title, systemImage: "checkmark") }
+                                    else { Text(mode.title) }
+                                }
+                                .accessibilityHint(mode.explanation)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(session.permissionMode?.title ?? session.permissions).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }.frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Permissions, \(session.permissionMode?.title ?? session.permissions)")
+                        .accessibilityIdentifier("composer-permissions")
+                        Menu {
+                            ForEach(session.supportedEfforts ?? [], id: \.self) { effort in
+                                Button {
+                                    Task { _ = await connection.selectEffort(effort, session: session) }
+                                } label: {
+                                    if effort == session.effort { Label(effort.capitalized, systemImage: "checkmark") }
+                                    else { Text(effort.capitalized) }
+                                }
+                            }
+                        } label: {
+                            Label(session.effort?.capitalized ?? "Effort", systemImage: "slider.horizontal.3")
+                                .lineLimit(1)
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .disabled(session.supportedEfforts?.isEmpty != false)
+                        .accessibilityLabel("Reasoning effort, \(session.effort ?? "unavailable")")
+                        .accessibilityIdentifier("composer-effort")
                     }
-                    .modifier(ComposerInputGlass())
+                    .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain)
+                    .disabled(!session.isRunning || !connection.online || connection.isBusy(session.id))
                     ComposerSendButton(lisp: lisp, busy: connection.isBusy(session.id), enabled: canSend) { send() }
                 }
             }
-            HStack(spacing: 12) {
-                Button { pickingModel = true } label: {
-                    HStack(spacing: 4) {
-                        Text(session.model).lineLimit(1).truncationMode(.middle)
-                        Image(systemName: "chevron.down").font(.caption2)
-                    }.frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Model, \(session.model)")
-                .accessibilityIdentifier("composer-model")
-                Spacer(minLength: 0)
-                Menu {
-                    ForEach(PermissionMode.allCases) { mode in
-                        Button {
-                            Task { _ = await connection.selectPermissions(mode, session: session) }
-                        } label: {
-                            if mode == session.permissionMode { Label(mode.title, systemImage: "checkmark") }
-                            else { Text(mode.title) }
-                        }
-                        .accessibilityHint(mode.explanation)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(session.permissionMode?.title ?? session.permissions).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.caption2)
-                    }.frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Permissions, \(session.permissionMode?.title ?? session.permissions)")
-                .accessibilityIdentifier("composer-permissions")
-                Menu {
-                    ForEach(session.supportedEfforts ?? [], id: \.self) { effort in
-                        Button {
-                            Task { _ = await connection.selectEffort(effort, session: session) }
-                        } label: {
-                            if effort == session.effort { Label(effort.capitalized, systemImage: "checkmark") }
-                            else { Text(effort.capitalized) }
-                        }
-                    }
-                } label: {
-                    Label(session.effort?.capitalized ?? "Effort", systemImage: "slider.horizontal.3")
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .disabled(session.supportedEfforts?.isEmpty != false)
-                .accessibilityLabel("Reasoning effort, \(session.effort ?? "unavailable")")
-                .accessibilityIdentifier("composer-effort")
-            }
-            .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain)
-            .disabled(!session.isRunning || !connection.online || connection.isBusy(session.id))
             if lisp {
                 Label(photos.isEmpty ? "Lisp runs in this session on your computer" : "Photos go with a message, not with Lisp",
                       systemImage: "terminal").font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(.horizontal, 16).padding(.top, 8)
+        }.padding(.horizontal, 12).padding(.top, 8)
             // Extend into the home-indicator area: the 44 pt control row already
             // centers its labels with room to spare. Keyboard avoidance still applies.
             .padding(.bottom, 4)
@@ -188,9 +191,9 @@ struct ComposerSendButton: View {
     private var label: some View {
         ZStack {
             if busy { ProgressView().controlSize(.small) }
-            else { Image(systemName: lisp ? "play.fill" : "arrow.up").font(.system(size: 20, weight: .semibold)) }
+            else { Image(systemName: lisp ? "play.fill" : "arrow.up").font(.system(size: 17, weight: .semibold)) }
         }
-        .frame(width: 48, height: 48)
+        .frame(width: 40, height: 40)
         .foregroundStyle(enabled ? Color.white : Color.secondary)
         .contentShape(Circle())
     }
@@ -208,5 +211,20 @@ struct ComposerSendButton: View {
         .accessibilityLabel(lisp ? "Run Lisp" : "Send prompt")
         .accessibilityIdentifier("composer-send")
         .keyboardShortcut(.return, modifiers: .command)
+    }
+}
+
+enum ComposerLabels {
+    /// A shorter model name for the control row, such as "Opus 5.5" for "claude-opus-5-5".
+    /// Other models keep their name without any provider prefix.
+    static func model(_ name: String) -> String {
+        let bare = name.split(separator: "/").last.map(String.init) ?? name
+        guard bare.hasPrefix("claude-") else { return bare }
+        var parts = bare.dropFirst("claude-".count).split(separator: "-").map(String.init)
+        if parts.count >= 3, let minor = parts.last, Int(minor) != nil, Int(parts[parts.count - 2]) != nil {
+            parts[parts.count - 2] += "." + minor
+            parts.removeLast()
+        }
+        return parts.map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 }

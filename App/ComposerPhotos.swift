@@ -54,8 +54,8 @@ struct ComposerPhotoButton: View {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 20, weight: .semibold))
-                .frame(width: 48, height: 48)
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 40, height: 40)
                 .contentShape(Circle())
                 .modifier(ComposerCircleGlass())
         }
@@ -95,15 +95,15 @@ struct ComposerPhotoStrip: View {
                     Image(uiImage: photo.thumbnail)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 64, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                         .accessibilityLabel("Attached photo")
                         .overlay(alignment: .topTrailing) {
                             Button { photos.removeAll { $0.id == photo.id } } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .symbolRenderingMode(.palette)
                                     .foregroundStyle(.white, .black.opacity(0.6))
-                                    .font(.title3)
+                                    .font(.body)
                             }
                             .buttonStyle(.plain)
                             .padding(3)
