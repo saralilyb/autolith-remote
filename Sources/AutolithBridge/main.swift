@@ -64,7 +64,9 @@ let alertService = try AlertPushService(file: URL(fileURLWithPath: tokenPath).de
 
 
 let photoDirectory = URL(fileURLWithPath: tokenPath).deletingLastPathComponent().appendingPathComponent("uploads")
-/// Requests carrying photos may be this large once their token is accepted; others stay small.
+/// Files sent from the phone are kept here, away from every workspace and repository.
+let fileUploadRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("autolith-home/uploads")
+/// Requests carrying attachments may be this large once their token is accepted; others stay small.
 let authenticatedBodyLimit = 12 * 1024 * 1024
 func maximumBody(_ authorization: String) -> Int { authorized(authorization) ? authenticatedBodyLimit : HTTPRequest.defaultBodyLimit }
 func execute(_ body: Data, context: BackendRequestContext = BackendRequestContext()) throws -> Data {
@@ -78,12 +80,21 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
     if let object = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
         if object["operation"] as? String == "tell" {
             // Autolith reads attached photos from local files, which only the bridge names.
+            // Other files are kept in the upload folder and named in the message.
             var forwarded = object
             forwarded["images"] = nil
             forwarded["photos"] = nil
+            forwarded["files"] = nil
+            let uploads = try FileAttachments.decode(object["files"] as? [Any] ?? [])
             let files = try PhotoAttachments.store(object["photos"] as? [Any] ?? [], in: photoDirectory)
             defer { PhotoAttachments.remove(files) }
             if !files.isEmpty { forwarded["images"] = files.map(\.path) }
+            let stored = try FileAttachments.store(uploads, under: fileUploadRoot)
+            if !stored.isEmpty {
+                let message = (object["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let note = FileAttachments.note(stored)
+                forwarded["message"] = message.isEmpty ? note : message + "\n\n" + note
+            }
             return try executeAutolith(JSONSerialization.data(withJSONObject: forwarded), context: context)
         }
         if var result = try messageService.handle(object, request: request, beforeMutation: { try context.check() }) {

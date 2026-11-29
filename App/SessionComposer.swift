@@ -7,6 +7,7 @@ struct SessionComposer: View {
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var pickingModel = false
     @State private var photos: [ComposerPhoto] = []
+    @State private var files: [ComposerFile] = []
     @AppStorage(ChatTextSize.storageKey) private var chatTextSize = ChatTextSize.followsSystem
     @Environment(\.dynamicTypeSize) private var systemTextSize
     private var draft: String { connection.drafts[session.id] ?? "" }
@@ -19,8 +20,9 @@ struct SessionComposer: View {
             .sorted { $0.name < $1.name }.prefix(6))
     }
     private var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var hasAttachments: Bool { !photos.isEmpty || !files.isEmpty }
     private var canSend: Bool {
-        (hasText || !photos.isEmpty) && !(lisp && !photos.isEmpty)
+        (hasText || hasAttachments) && !(lisp && hasAttachments)
             && session.isRunning && connection.online && !connection.isBusy(session.id)
     }
     var body: some View {
@@ -39,8 +41,8 @@ struct SessionComposer: View {
                     }
                 }.scrollIndicators(.hidden)
             }
-            if !photos.isEmpty {
-                ComposerPhotoStrip(photos: $photos)
+            if hasAttachments {
+                ComposerPhotoStrip(photos: $photos, files: $files)
             }
             // The field takes the full width; attach and send sit in the control row below,
             // which the model and permission pickers already occupy.
@@ -64,7 +66,7 @@ struct SessionComposer: View {
             .modifier(ComposerInputGlass())
             ComposerGlassGroup {
                 HStack(spacing: 10) {
-                    ComposerPhotoButton(photos: $photos, enabled: !lisp && session.isRunning && connection.online)
+                    ComposerPhotoButton(photos: $photos, files: $files, enabled: !lisp && session.isRunning && connection.online)
                     HStack(spacing: 12) {
                         Button { pickingModel = true } label: {
                             HStack(spacing: 4) {
@@ -117,7 +119,7 @@ struct SessionComposer: View {
                 }
             }
             if lisp {
-                Label(photos.isEmpty ? "Lisp runs in this session on your computer" : "Photos go with a message, not with Lisp",
+                Label(hasAttachments ? "Attachments go with a message, not with Lisp" : "Lisp runs in this session on your computer",
                       systemImage: "terminal").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(.horizontal, 12).padding(.top, 8)
@@ -147,15 +149,18 @@ struct SessionComposer: View {
     private func send(_ nativeText: String? = nil) {
         let message = nativeText ?? draft
         let attached = photos
-        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attached.isEmpty,
-              !(lisp && !attached.isEmpty),
+        let attachedFiles = files
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments,
+              !(lisp && hasAttachments),
               session.isRunning, connection.online, !connection.isBusy(session.id) else { return }
         let donate = !lisp && !message.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
         let sequence = connection.events[session.id]?.compactMap { Int($0.id) }.max() ?? 0
         Task {
-            if await connection.control("tell", id: session.id, message: message, photos: attached.map(\.jpeg)) {
+            if await connection.control("tell", id: session.id, message: message, photos: attached.map(\.jpeg),
+                                        files: attachedFiles.map(\.payload)) {
                 if draft == message { binding.wrappedValue = ""; selection = NSRange(location: 0, length: 0); editRevision += 1 }
                 photos.removeAll { sent in attached.contains { $0.id == sent.id } }
+                files.removeAll { sent in attachedFiles.contains { $0.id == sent.id } }
                 if #available(iOS 27.0, macOS 27.0, *), donate {
                     await SiriInteractionDonation.sent(text: message, session: session, connection: connection, after: sequence)
                 }

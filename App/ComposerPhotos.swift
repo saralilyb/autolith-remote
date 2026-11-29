@@ -40,10 +40,11 @@ struct ComposerPhoto: Identifiable, Sendable {
     }
 }
 
-/// The composer's attach button: the camera, a document scan, the photo library, image files
-/// or a drawing. Each ends up as photos for the next message.
+/// The composer's attach button: the camera, a document scan, the photo library, files or a
+/// drawing. Images end up as photos for the next message, other files as files.
 struct ComposerPhotoButton: View {
     @Binding var photos: [ComposerPhoto]
+    @Binding var files: [ComposerFile]
     let enabled: Bool
     @State private var choosing = false
     @State private var capturing = false
@@ -51,7 +52,7 @@ struct ComposerPhotoButton: View {
     @State private var importing = false
     @State private var drawing = false
     @State private var chosen: [PhotosPickerItem] = []
-
+    @State private var problem: String?
     var body: some View {
         Menu {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
@@ -70,7 +71,7 @@ struct ComposerPhotoButton: View {
                 .contentShape(Circle())
                 .modifier(ComposerCircleGlass())
         }
-        .disabled(!enabled || photos.count >= ComposerPhoto.limit)
+        .disabled(!enabled || (photos.count >= ComposerPhoto.limit && files.count >= ComposerFile.limit))
         .accessibilityLabel("Attach")
         .accessibilityIdentifier("composer-attach")
         .photosPicker(isPresented: $choosing, selection: $chosen,
@@ -85,16 +86,26 @@ struct ComposerPhotoButton: View {
                 }
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             Task {
-                for url in urls where photos.count < ComposerPhoto.limit {
+                for url in urls {
                     let scoped = url.startAccessingSecurityScopedResource()
-                    let data = try? Data(contentsOf: url)
-                    if scoped { url.stopAccessingSecurityScopedResource() }
-                    if let data { add(await ComposerPhoto.prepare(data)) }
+                    if ComposerFile.isImage(url) {
+                        let data = photos.count < ComposerPhoto.limit ? try? Data(contentsOf: url) : nil
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        if let data { add(await ComposerPhoto.prepare(data)) }
+                    } else {
+                        addFile(at: url)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    }
                 }
             }
+        }
+        .alert("Could not attach", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+            Button("OK") {}
+        } message: {
+            Text(problem ?? "")
         }
         .fullScreenCover(isPresented: $capturing) {
             CameraPicker { image in Task { add(await ComposerPhoto.prepare(image)) } }
@@ -114,11 +125,25 @@ struct ComposerPhotoButton: View {
     private func add(_ photo: ComposerPhoto?) {
         if let photo, photos.count < ComposerPhoto.limit { photos.append(photo) }
     }
+
+    private func addFile(at url: URL) {
+        let name = url.lastPathComponent
+        guard files.count < ComposerFile.limit else { problem = "Attach at most \(ComposerFile.limit) files."; return }
+        let used = photos.reduce(0) { $0 + $1.jpeg.count } + files.reduce(0) { $0 + $1.data.count }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard used + size <= ComposerFile.byteLimit else { problem = "\(name) does not fit: a message carries at most 8 MB."; return }
+        guard let data = try? Data(contentsOf: url), used + data.count <= ComposerFile.byteLimit else {
+            problem = "\(name) could not be read."
+            return
+        }
+        files.append(ComposerFile(name: name, data: data))
+    }
 }
 
-/// Thumbnails of the photos that go with the next message.
+/// The photos and files that go with the next message.
 struct ComposerPhotoStrip: View {
     @Binding var photos: [ComposerPhoto]
+    @Binding var files: [ComposerFile]
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -131,21 +156,37 @@ struct ComposerPhotoStrip: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                         .accessibilityLabel("Attached photo")
                         .overlay(alignment: .topTrailing) {
-                            Button { photos.removeAll { $0.id == photo.id } } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .symbolRenderingMode(.palette)
-                                    .foregroundStyle(.white, .black.opacity(0.6))
-                                    .font(.body)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(3)
-                            .accessibilityLabel("Remove photo")
+                            removeButton("Remove photo") { photos.removeAll { $0.id == photo.id } }
+                        }
+                }
+                ForEach(files) { file in
+                    Label(file.name, systemImage: "doc")
+                        .font(.caption)
+                        .lineLimit(1).truncationMode(.middle)
+                        .padding(.leading, 10).padding(.trailing, 22)
+                        .frame(maxWidth: 180, minHeight: 44)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityLabel("Attached file, \(file.name)")
+                        .overlay(alignment: .topTrailing) {
+                            removeButton("Remove \(file.name)") { files.removeAll { $0.id == file.id } }
                         }
                 }
             }
             .padding(.top, 4)
         }
         .scrollIndicators(.hidden)
+    }
+
+    private func removeButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, .black.opacity(0.6))
+                .font(.body)
+        }
+        .buttonStyle(.plain)
+        .padding(3)
+        .accessibilityLabel(label)
     }
 }
 
