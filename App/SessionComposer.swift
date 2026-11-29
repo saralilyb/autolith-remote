@@ -7,6 +7,8 @@ struct SessionComposer: View {
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var pickingModel = false
     @State private var photos: [ComposerPhoto] = []
+    @AppStorage(ChatTextSize.storageKey) private var chatTextSize = ChatTextSize.followsSystem
+    @Environment(\.dynamicTypeSize) private var systemTextSize
     private var draft: String { connection.drafts[session.id] ?? "" }
     private var binding: Binding<String> { Binding(get: { draft }, set: { connection.drafts[session.id] = $0 }) }
     private var lisp: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("(") }
@@ -42,7 +44,8 @@ struct SessionComposer: View {
             }
             // The field takes the full width; attach and send sit in the control row below,
             // which the model and permission pickers already occupy.
-            PromptEditor(text: binding, selection: $selection, lisp: lisp, editRevision: editRevision, send: { send($0) }, complete: { text, caret in
+            PromptEditor(text: binding, selection: $selection, lisp: lisp, textSize: ChatTextSize.size(chatTextSize, system: systemTextSize),
+                         editRevision: editRevision, send: { send($0) }, complete: { text, caret in
                 guard let context = ComposerContext(text: text, caret: caret.location),
                       let item = connection.completions.filter({ $0.name.lowercased().hasPrefix(context.prefix.lowercased()) })
                         .sorted(by: { $0.name < $1.name }).first else { return nil }
@@ -54,6 +57,7 @@ struct SessionComposer: View {
                 if draft.isEmpty {
                     Text("Message or (Lisp expression)").foregroundStyle(.secondary)
                         .lineLimit(1).padding(.horizontal, 13).padding(.top, 12)
+                        .chatTextSize(chatTextSize)
                         .allowsHitTesting(false)
                 }
             }

@@ -14,6 +14,16 @@ enum ChatTextSize {
         return min(max(current + offset, 0), sizes.count - 1)
     }
 
+    /// The chosen size, or `system` when none is chosen.
+    static func size(_ stored: Int, system: DynamicTypeSize) -> DynamicTypeSize {
+        sizes.indices.contains(stored) ? sizes[stored] : system
+    }
+
+    /// Traits for sizing UIKit fonts, which a SwiftUI dynamic type override does not reach.
+    static func traits(_ size: DynamicTypeSize) -> UITraitCollection {
+        UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(size))
+    }
+
     static func name(_ size: DynamicTypeSize) -> String {
         switch size {
         case .xSmall: "Extra small"
@@ -67,8 +77,7 @@ struct ChatTextSizePicker: View {
 
     /// Settings rows ignore a dynamic type override, so the preview sizes its font itself.
     private var previewFont: Font {
-        let size = ChatTextSize.sizes.indices.contains(stored) ? ChatTextSize.sizes[stored] : system
-        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(size))
+        let traits = ChatTextSize.traits(ChatTextSize.size(stored, system: system))
         return Font(UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits))
     }
 

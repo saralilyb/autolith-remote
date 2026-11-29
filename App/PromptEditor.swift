@@ -5,6 +5,7 @@ struct PromptEditor: UIViewRepresentable {
     @Binding var text: String
     @Binding var selection: NSRange
     let lisp: Bool
+    let textSize: DynamicTypeSize
     let editRevision: Int
     let send: (String) -> Void
     let complete: (String, NSRange) -> (String, NSRange)?
@@ -44,7 +45,7 @@ struct PromptEditor: UIViewRepresentable {
         view.delegate = context.coordinator
         view.backgroundColor = .clear
         view.returnKeyType = .send
-        view.adjustsFontForContentSizeCategory = true
+        view.adjustsFontForContentSizeCategory = false
         view.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
         view.accessibilityLabel = "Prompt or Lisp expression"
         view.accessibilityHint = "Return sends. Shift Return inserts a new line. Tab accepts a completion."
@@ -64,7 +65,11 @@ struct PromptEditor: UIViewRepresentable {
             context.coordinator.initialized = true
             context.coordinator.editRevision = editRevision
         }
-        view.font = lisp ? UIFontMetrics.default.scaledFont(for: .monospacedSystemFont(ofSize: 17, weight: .regular)) : .preferredFont(forTextStyle: .body)
+        // Size the font from the chat text size; UIKit ignores SwiftUI's dynamic type override.
+        let traits = ChatTextSize.traits(textSize)
+        view.font = lisp
+            ? UIFontMetrics.default.scaledFont(for: .monospacedSystemFont(ofSize: 17, weight: .regular), compatibleWith: traits)
+            : .preferredFont(forTextStyle: .body, compatibleWith: traits)
     }
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
