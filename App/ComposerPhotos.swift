@@ -1,6 +1,8 @@
+import PencilKit
 import PhotosUI
 import SwiftUI
 import UIKit
+import VisionKit
 
 /// A photo waiting in the composer, already scaled and encoded for sending.
 struct ComposerPhoto: Identifiable, Sendable {
@@ -38,20 +40,29 @@ struct ComposerPhoto: Identifiable, Sendable {
     }
 }
 
-/// The composer's attach button: choose photos from the library or take one with the camera.
+/// The composer's attach button: the camera, a document scan, the photo library, image files
+/// or a drawing. Each ends up as photos for the next message.
 struct ComposerPhotoButton: View {
     @Binding var photos: [ComposerPhoto]
     let enabled: Bool
     @State private var choosing = false
     @State private var capturing = false
+    @State private var scanning = false
+    @State private var importing = false
+    @State private var drawing = false
     @State private var chosen: [PhotosPickerItem] = []
 
     var body: some View {
         Menu {
-            Button("Photo Library", systemImage: "photo.on.rectangle") { choosing = true }
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("Take Photo", systemImage: "camera") { capturing = true }
+                Button("Camera", systemImage: "camera") { capturing = true }
             }
+            if VNDocumentCameraViewController.isSupported {
+                Button("Scan Document", systemImage: "doc.viewfinder") { scanning = true }
+            }
+            Button("Photo Library", systemImage: "photo.on.rectangle") { choosing = true }
+            Button("Files", systemImage: "folder") { importing = true }
+            Button("Drawing", systemImage: "scribble") { drawing = true }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 17, weight: .semibold))
@@ -60,7 +71,7 @@ struct ComposerPhotoButton: View {
                 .modifier(ComposerCircleGlass())
         }
         .disabled(!enabled || photos.count >= ComposerPhoto.limit)
-        .accessibilityLabel("Attach photos")
+        .accessibilityLabel("Attach")
         .accessibilityIdentifier("composer-attach")
         .photosPicker(isPresented: $choosing, selection: $chosen,
                       maxSelectionCount: max(1, ComposerPhoto.limit - photos.count), matching: .images)
@@ -69,18 +80,39 @@ struct ComposerPhotoButton: View {
             chosen = []
             Task {
                 for item in items where photos.count < ComposerPhoto.limit {
-                    guard let data = try? await item.loadTransferable(type: Data.self),
-                          let photo = await ComposerPhoto.prepare(data) else { continue }
-                    photos.append(photo)
+                    guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+                    add(await ComposerPhoto.prepare(data))
+                }
+            }
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            Task {
+                for url in urls where photos.count < ComposerPhoto.limit {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    let data = try? Data(contentsOf: url)
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    if let data { add(await ComposerPhoto.prepare(data)) }
                 }
             }
         }
         .fullScreenCover(isPresented: $capturing) {
-            CameraPicker { image in
-                Task { if let photo = await ComposerPhoto.prepare(image), photos.count < ComposerPhoto.limit { photos.append(photo) } }
+            CameraPicker { image in Task { add(await ComposerPhoto.prepare(image)) } }
+                .ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $scanning) {
+            DocumentScanner { pages in
+                Task { for page in pages where photos.count < ComposerPhoto.limit { add(await ComposerPhoto.prepare(page)) } }
             }
             .ignoresSafeArea()
         }
+        .sheet(isPresented: $drawing) {
+            DrawingSheet { image in Task { add(await ComposerPhoto.prepare(image)) } }
+        }
+    }
+
+    private func add(_ photo: ComposerPhoto?) {
+        if let photo, photos.count < ComposerPhoto.limit { photos.append(photo) }
     }
 }
 
@@ -155,4 +187,90 @@ struct CameraPicker: UIViewControllerRepresentable {
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
     }
+}
+
+/// The system document scanner, returning each scanned page.
+struct DocumentScanner: UIViewControllerRepresentable {
+    let scanned: ([UIImage]) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let scanner = VNDocumentCameraViewController()
+        scanner.delegate = context.coordinator
+        return scanner
+    }
+
+    func updateUIViewController(_ scanner: VNDocumentCameraViewController, context: Context) {}
+
+    @MainActor final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        private let parent: DocumentScanner
+        init(_ parent: DocumentScanner) { self.parent = parent }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+            parent.scanned((0..<scan.pageCount).map(scan.imageOfPage))
+            parent.dismiss()
+        }
+
+        func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) { parent.dismiss() }
+
+        func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
+            parent.dismiss()
+        }
+    }
+}
+
+/// A blank canvas for a quick sketch, attached as an image on a white background.
+struct DrawingSheet: View {
+    let finished: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var canvas = PKCanvasView()
+
+    var body: some View {
+        NavigationStack {
+            DrawingCanvas(canvas: canvas)
+                .background(Color.white)
+                .navigationTitle("Drawing")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Attach") {
+                            finished(rendered())
+                            dismiss()
+                        }
+                        .disabled(canvas.drawing.strokes.isEmpty)
+                    }
+                }
+        }
+    }
+
+    /// The visible canvas, light mode, with the strokes drawn over white.
+    private func rendered() -> UIImage {
+        let bounds = canvas.bounds
+        var strokes: UIImage!
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            strokes = canvas.drawing.image(from: bounds, scale: UIScreen.main.scale)
+        }
+        return UIGraphicsImageRenderer(bounds: bounds).image { context in
+            UIColor.white.setFill()
+            context.fill(bounds)
+            strokes.draw(in: bounds)
+        }
+    }
+}
+
+private struct DrawingCanvas: UIViewRepresentable {
+    let canvas: PKCanvasView
+
+    func makeUIView(context: Context) -> PKCanvasView {
+        canvas.drawingPolicy = .anyInput
+        canvas.backgroundColor = .white
+        canvas.overrideUserInterfaceStyle = .light
+        canvas.tool = PKInkingTool(.pen, color: .black, width: 4)
+        return canvas
+    }
+
+    func updateUIView(_ canvas: PKCanvasView, context: Context) {}
 }
