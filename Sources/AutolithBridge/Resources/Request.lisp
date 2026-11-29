@@ -77,27 +77,34 @@
        (status-json (identifier &optional channel)
          (let ((live (live-status identifier)))
            (if live (live-json live) (stopped-json identifier channel))))
-       (person-channels ()
-         (let* ((world (world-load configuration))
-                (person (world-human-participant world))
+       (person-channels (world)
+         (let* ((person (world-human-participant world))
                 (owner (and person (participant-identifier person))))
            (remove-if-not (lambda (channel)
                             (and (not (channel-inbox-p channel))
                                  (equal (channel-owner channel) owner)))
                           (world-channels world))))
        (sessions ()
-         (let ((live (live-statuses)))
-           (coerce
-            (loop for channel in (person-channels)
-                  for identifier = (channel-identifier channel)
-                  for fields = (find identifier live
-                                     :key (lambda (status) (getf status :session-id))
-                                     :test #'equal)
-                  for session = (if fields (live-json fields) (stopped-json identifier channel))
-                  when session
-                    do (setf (gethash "updatedAt" session) (updated-at identifier))
-                    and collect session)
-            'vector)))
+         (let* ((live (live-statuses))
+                (world (world-load configuration))
+                (stored (mapcar #'channel-identifier (world-channels world)))
+                (rows (loop for channel in (person-channels world)
+                            for identifier = (channel-identifier channel)
+                            for fields = (find identifier live
+                                               :key (lambda (status) (getf status :session-id))
+                                               :test #'equal)
+                            for session = (if fields (live-json fields) (stopped-json identifier channel))
+                            when session
+                              do (setf (gethash "updatedAt" session) (updated-at identifier))
+                              and collect session)))
+           ;; A new session enters the world store with its first message; until
+           ;; then only its host reports it.
+           (dolist (fields live)
+             (unless (member (getf fields :session-id) stored :test #'equal)
+               (let ((session (live-json fields)))
+                 (setf (gethash "updatedAt" session) (unix-time (get-universal-time)))
+                 (push session rows))))
+           (coerce rows 'vector)))
        (clip (text limit)
          "Return TEXT cut to LIMIT characters, and whether it was cut."
          (if (> (length text) limit)
@@ -349,9 +356,12 @@ per quote or backslash when printed as a Lisp string, and a separator."
             (let ((identifier (required "id")))
               (when (live-status identifier)
                 (fail "Stop the session before deleting it."))
-              ;; Removal takes the channel's lease, so a host started after the
-              ;; check makes it fail rather than lose live work.
-              (channel-remove configuration (list identifier) :tool-name "autolith-bridge")
+              ;; A session stopped before its first message never entered the
+              ;; world store, so there is nothing left to remove.
+              (when (world-channel-p identifier)
+                ;; Removal takes the channel's lease, so a host started after the
+                ;; check makes it fail rather than lose live work.
+                (channel-remove configuration (list identifier) :tool-name "autolith-bridge"))
               (json-object "ok" t)))
            ((string= operation "tell")
             (let ((images (coerce (or (json-get request "images") #()) 'list))
