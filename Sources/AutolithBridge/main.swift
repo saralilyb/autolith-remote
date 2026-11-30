@@ -61,7 +61,14 @@ let alertService = try AlertPushService(file: URL(fileURLWithPath: tokenPath).de
     if let error = result["error"] as? String { throw BridgeError.invalid(error) }
     return result
 }
-
+// Session streams, response notifications and Live Activities look again soon after the
+// world announces a change; their timers remain the fallback.
+if let changes = managedBackend.changes {
+    changes.observe(atMostEvery: 3, on: DispatchQueue(label: "autolith.notification-changes")) {
+        Task { await alertService.pollOnce(); await pushService.pollOnce() }
+    }
+    changes.start()
+}
 
 let photoDirectory = URL(fileURLWithPath: tokenPath).deletingLastPathComponent().appendingPathComponent("uploads")
 /// Files sent from the phone are kept here, away from every workspace and repository.
@@ -252,6 +259,7 @@ final class Client {
                         guard streamSlots.wait(timeout: .now()) == .success else { self.fail(503, "Too many event streams"); return }
                         self.finished = true
                         let stream = EventStream(connection: self.connection, queue: queue, backend: backend,
+                                                 changes: managedBackend.changes,
                                                  receiptRevision: { messageService.outbox.revision }) { streamSlots.signal() }
                         self.stream = stream
                         let remainder = Data(self.data.dropFirst(upgrade.consumedBytes))

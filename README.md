@@ -76,7 +76,7 @@ Set both `AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET` and `AUTOLITH_MANAGEMENT_REPL_TO
 
 Management RPC evaluates trusted Lisp with the host user's privileges. Keep its token on the host and separate from the phone-facing token. The world's management REPL has fixed limits: 10 seconds per evaluation and 256 KiB each for source and printed output. Requests whose Lisp form would exceed the source limit are rejected before sending. Transcripts arrive in pages below the output limit, oldest first after the requested cursor, and the bridge joins them. A full read keeps the newest 6 MiB and marks the reply `truncated`; an incremental read that reaches that size stops with `more`. Message text longer than 12,000 characters and tool text longer than 2,000 are cut and marked `clipped`.
 
-Live status and durable transcripts refresh through polling. This backend does not install token-streaming hooks or automatically stop idle sessions. Stop remains available explicitly in the app, and saved history remains available for Resume.
+Live status and durable transcripts refresh when the world announces a change: the bridge follows the world's read-only change feed (`:watch-world`, as Autolith's sidebar does) and polls every two seconds only while that feed is unavailable. Response notifications and Live Activity pushes also check again within three seconds of a change. This backend does not install token-streaming hooks or automatically stop idle sessions. Stop remains available explicitly in the app, and saved history remains available for Resume.
 
 The companion binds only `127.0.0.1:4318`. Tailscale Serve supplies private tailnet HTTPS; the companion additionally checks a bearer token. Anyone with both network access and the token can control sessions as the host user. Store provider credentials on the backend host. Rotate the companion token by replacing its file and restarting the companion, then updating the mobile client.
 
@@ -126,7 +126,7 @@ Sessions are channels of the world server. They need no terminal attachment, and
 
 New sessions select a computer workspace and permission mode. **Ask on Computer** requires a controlling terminal for command approvals; without one, Autolith refuses the protected command. **Automatic** uses Autolith's existing permission classifier for unattended work. The session menu can switch between these modes. This client does not impersonate terminal approval dialogs.
 
-Conversation updates show durable messages and tool events, refreshed every two seconds while the app is active. Token-by-token ephemeral output and terminal-only interactive pickers are not transported. In-memory drafts survive changing the selected session. Failed sends keep the draft; mutations are never automatically retried. After a timeout, refresh before retrying, as the computer may have accepted the operation.
+Conversation updates show durable messages and tool events, refreshed within about a second of a change while the app is active. Token-by-token ephemeral output and terminal-only interactive pickers are not transported. In-memory drafts survive changing the selected session. Failed sends keep the draft; mutations are never automatically retried. After a timeout, refresh before retrying, as the computer may have accepted the operation.
 
 ## Verification
 

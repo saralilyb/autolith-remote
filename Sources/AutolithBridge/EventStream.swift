@@ -22,10 +22,19 @@ final class EventStream {
     private var sessionID = ""
     private var epoch = ""
     private var sequence = 0
+    private let changes: WorldChangeFeed?
+    private var changeObserver: UUID?
+    /// The feed generation and outbox revision the last snapshot started from; nil before the first.
+    private var seenGeneration: UInt64?
+    private var seenReceipt = ""
+    private var lastPoll: UInt64 = 0
+    private var recheckScheduled = false
+    private var lastSnapshot: Data?
 
-    init(connection: BridgeConnection, queue: DispatchQueue, backend: BackendPool,
+    init(connection: BridgeConnection, queue: DispatchQueue, backend: BackendPool, changes: WorldChangeFeed? = nil,
          receiptRevision: @escaping () -> String = { "" }, onClose: @escaping () -> Void) {
         self.connection = connection; self.queue = queue; self.backend = backend; self.onClose = onClose
+        self.changes = changes
         self.receiptRevision = receiptRevision
     }
 
@@ -96,11 +105,52 @@ final class EventStream {
         epoch = object["epoch"] as? String ?? ""
         subscribed = true
         epoch = UUID().uuidString
+        if let changes {
+            changeObserver = changes.observe { [weak self] in
+                self?.queue.async { [weak self] in self?.pollIfNeeded() }
+            }
+        }
         let pollTimer = DispatchSource.makeTimerSource(queue: queue)
-        pollTimer.schedule(deadline: .now(), repeating: 2)
-        pollTimer.setEventHandler { [weak self] in self?.poll() }
+        pollTimer.schedule(deadline: .now(), repeating: 1)
+        pollTimer.setEventHandler { [weak self] in self?.pollIfNeeded() }
         self.pollTimer = pollTimer
         pollTimer.resume()
+    }
+
+    /// Snapshots start at most once per interval, however often the world changes.
+    static let minimumPollInterval: TimeInterval = 1
+    /// Without the world change feed, the stream polls on this interval.
+    static let fallbackPollInterval: TimeInterval = 2
+    /// With the feed, a slow refresh covers anything it does not announce.
+    static let refreshInterval: TimeInterval = 30
+
+    /// Starts a snapshot when the world or the outbox changed, or when the interval for the
+    /// feed's state has elapsed.
+    private func pollIfNeeded() {
+        guard !closing, subscribed, !pollInFlight else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = seenGeneration == nil ? TimeInterval.infinity : TimeInterval(now - lastPoll) / 1e9
+        let generation = changes?.generation ?? 0
+        let receipt = receiptRevision()
+        let live = changes?.connected == true
+        let due = seenGeneration == nil || receipt != seenReceipt
+            || (live && generation != seenGeneration)
+            || elapsed >= (live ? Self.refreshInterval : Self.fallbackPollInterval)
+        guard due else { return }
+        guard elapsed >= Self.minimumPollInterval else {
+            if !recheckScheduled {
+                recheckScheduled = true
+                queue.asyncAfter(deadline: .now() + (Self.minimumPollInterval - elapsed)) { [weak self] in
+                    self?.recheckScheduled = false
+                    self?.pollIfNeeded()
+                }
+            }
+            return
+        }
+        seenGeneration = generation
+        seenReceipt = receipt
+        lastPoll = now
+        poll()
     }
 
     private var pollContext: BackendRequestContext?
@@ -123,11 +173,18 @@ final class EventStream {
                 guard !self.closing else { return }
                 switch result {
                 case .success(let snapshot):
-                    let envelope: [String: Any] = ["version": 1, "type": "snapshot", "sessionID": id,
-                        "epoch": self.epoch, "sequence": self.sequence + 1, "status": snapshot["status"]!, "activity": [],
-                        "transcriptRevision": snapshot["transcriptRevision"]!]
-                    do { self.consumeLine(try JSONSerialization.data(withJSONObject: envelope)) }
-                    catch { self.fail("Could not encode session status.") }
+                    // The app needs a snapshot only when it differs from the last one.
+                    let state = try? JSONSerialization.data(withJSONObject: ["status": snapshot["status"]!, "transcriptRevision": snapshot["transcriptRevision"]!],
+                                                            options: .sortedKeys)
+                    if state == nil || state != self.lastSnapshot {
+                        self.lastSnapshot = state
+                        let envelope: [String: Any] = ["version": 1, "type": "snapshot", "sessionID": id,
+                            "epoch": self.epoch, "sequence": self.sequence + 1, "status": snapshot["status"]!, "activity": [],
+                            "transcriptRevision": snapshot["transcriptRevision"]!]
+                        do { self.consumeLine(try JSONSerialization.data(withJSONObject: envelope)) }
+                        catch { self.fail("Could not encode session status."); return }
+                    }
+                    self.pollIfNeeded()
                 case .failure(let error): self.fail(error.localizedDescription)
                 }
             }
@@ -204,6 +261,7 @@ final class EventStream {
     private func stopPolling() {
         pollTimer?.cancel(); pollTimer = nil
         pollContext?.cancel(); pollContext = nil
+        if let changeObserver { changes?.removeObserver(changeObserver); self.changeObserver = nil }
     }
 
     func stop() {

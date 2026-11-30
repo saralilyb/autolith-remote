@@ -14,22 +14,24 @@ Send one text message within ten seconds of the upgrade:
 
 Each socket watches one session. Open a new socket to change sessions. The session ID must be nonempty and at most 1,024 UTF-8 bytes. Optional `epoch` must be a string; optional `after` must be an integer from 0 through 9007199254740991. These cursors are validated but ignored: each subscription starts with a fresh epoch and current state.
 
-The bridge requests only the selected session's status and transcript source description immediately and every two seconds. It skips a polling tick while the previous request is outstanding. Replay segment identities, sizes, nanosecond modification/change times, and live local-operation context determine the source revision without reading message history. For backend installation and gateway configuration, see [README.md](README.md#companion-bridge).
+The bridge requests only the selected session's status and transcript source description. Replay segment identities, sizes, nanosecond modification/change times, and live local-operation context determine the source revision without reading message history. For backend installation and gateway configuration, see [README.md](README.md#companion-bridge).
+
+The bridge follows the world server's change feed, the read-only `:watch-world` subscription Autolith's own sidebar uses. It finds the world's loopback port and token in `<state-root>/world/endpoints/world.sexp` on each connection and reconnects with delays bounded at 30 seconds. A change notice, or a change in the bridge's outbox, starts a request at once; requests start at most once a second and never overlap, and a slow refresh runs every 30 seconds. While the feed is unavailable, or with an explicit management REPL, the bridge requests every two seconds instead.
 
 ## Snapshots
 
-Every successful poll sends a replacement snapshot with `version: 1`, `type: "snapshot"`, `sessionID`, `epoch`, `sequence`, `status`, `transcriptRevision`, and `activity: []`. The revision includes durable outbox and read-state changes. The client synchronizes history when this revision changes or a new stream epoch starts. Legacy snapshots without a revision still trigger synchronization. Sequence numbers start at 1 and increase within the connection's epoch, including when status is unchanged.
+A snapshot carries `version: 1`, `type: "snapshot"`, `sessionID`, `epoch`, `sequence`, `status`, `transcriptRevision`, and `activity: []`. The first request of a subscription always sends one; later requests send one only when status or revision differ from the last. The revision includes durable outbox and read-state changes. The client synchronizes history when this revision changes or a new stream epoch starts. Legacy snapshots without a revision still trigger synchronization. Sequence numbers start at 1 and increase within the connection's epoch.
 
-The current implementation supplies session status rather than token or tool activity. Fetch conversation history separately through RPC. The client supports additional event envelope types for compatibility, but the polling bridge emits snapshots.
+The current implementation supplies session status rather than token or tool activity. Fetch conversation history separately through RPC. The client supports additional event envelope types for compatibility, but the bridge emits snapshots.
 
 A missing session or backend failure produces an error and closes the connection. Error text is bounded to 4,096 characters.
 
 ## Limits and lifecycle
 
-The bridge admits four simultaneous streams separately from HTTP operation slots. Incoming WebSocket messages are limited to 8,192 bytes and pending sends to 2 MiB. Closing a stream cancels its polling timer and outstanding backend request context.
+The bridge admits four simultaneous streams separately from HTTP operation slots. Incoming WebSocket messages are limited to 8,192 bytes and pending sends to 2 MiB. Closing a stream cancels its timer, its change-feed observer and its outstanding backend request context.
 
 The bridge sends pings every 15 seconds and closes connections whose last matching pong is over 45 seconds old. The app closes its socket in the background and reconnects in the foreground with retry delays bounded at 30 seconds.
 
 ## Validation
 
-Run `swift test`. Event-stream tests cover subscription validation, authentication and Origin rejection, upgrade-byte handoff, successive polling snapshots with a stable epoch, independent stream admission, and HTTP connection reuse. Client tests cover revision-based invalidation, replacement snapshots, sequence gaps and epoch changes, compatibility events, and activity bounds.
+Run `swift test`. Event-stream tests cover subscription validation, authentication and Origin rejection, upgrade-byte handoff, successive polling snapshots with a stable epoch, independent stream admission, HTTP connection reuse, and the world change feed's endpoint record, request frame, notices and refusal. Client tests cover revision-based invalidation, replacement snapshots, sequence gaps and epoch changes, compatibility events, and activity bounds.

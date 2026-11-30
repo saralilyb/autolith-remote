@@ -173,13 +173,16 @@ final class EventStreamTests: XCTestCase {
             let server = management
             server.serve { socket in
                 try server.authenticate(socket)
+                // Each poll reports another job count, so every poll's snapshot differs and is sent.
+                var polls = 0
                 while true {
                     let form: ManagementForm
                     do { form = try server.receive(socket) } catch { return }
                     let request = try ManagementTestServer.request(form)
                     if request["operation"] as? String == "identity" { try server.reply(socket, ["id": "gateway"]) }
                     else if request["operation"] as? String == "transcript-source" {
-                        try server.reply(socket, ["files": [], "context": [], "status": ["id": "s", "state": "idle"]])
+                        polls += 1
+                        try server.reply(socket, ["files": [], "context": [], "status": ["id": "s", "state": "idle", "jobs": polls]])
                     } else { try server.reply(socket, ["sessions": [["id": "s", "state": "idle"]]]) }
                 }
             }

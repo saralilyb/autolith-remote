@@ -15,6 +15,8 @@ final class ManagedBackend {
     let tokenPath: String
     /// False when AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET and _TOKEN_FILE name an explicit endpoint.
     let usesWorld: Bool
+    /// The world's change notices, when the bridge uses the world server; started by the caller.
+    let changes: WorldChangeFeed?
     private let environment: [String: String]
     private let launchLock = NSLock()
     private var lastLaunch = -TimeInterval.infinity
@@ -44,7 +46,11 @@ final class ManagedBackend {
         }
         backend = try BackendPool(socketPath: socketPath, tokenPath: tokenPath)
         if usesWorld {
+            let stateRoot = URL(fileURLWithPath: socketPath).deletingLastPathComponent().deletingLastPathComponent()
+            changes = WorldChangeFeed(record: WorldChangeFeed.record(stateRoot: stateRoot))
             backend.startUnavailableWorld = { [unowned self] context in try self.relaunchWorld(context: context) }
+        } else {
+            changes = nil
         }
     }
 
