@@ -30,11 +30,24 @@ final class EventStream {
     private var lastPoll: UInt64 = 0
     private var recheckScheduled = false
     private var lastSnapshot: Data?
+    /// Finds a running channel's endpoint, or nil; without it no text is streamed.
+    private let channelEndpoint: ((String) -> DaemonConnection.Endpoint?)?
+    private var follower: ChannelTextFollower?
+    private var lastFollowAttempt: UInt64?
+    /// The assistant text streaming now, sent to the app as a draft row until it is a durable record.
+    private var draftID: String?
+    private var draftAnnounced = false
+    private var draftBytes = 0
+    private var draftCount = 0
+    private var pendingDraft = ""
+    private var draftFlushScheduled = false
 
     init(connection: BridgeConnection, queue: DispatchQueue, backend: BackendPool, changes: WorldChangeFeed? = nil,
+         channelEndpoint: ((String) -> DaemonConnection.Endpoint?)? = nil,
          receiptRevision: @escaping () -> String = { "" }, onClose: @escaping () -> Void) {
         self.connection = connection; self.queue = queue; self.backend = backend; self.onClose = onClose
         self.changes = changes
+        self.channelEndpoint = channelEndpoint
         self.receiptRevision = receiptRevision
     }
 
@@ -127,7 +140,9 @@ final class EventStream {
     /// Starts a snapshot when the world or the outbox changed, or when the interval for the
     /// feed's state has elapsed.
     private func pollIfNeeded() {
-        guard !closing, subscribed, !pollInFlight else { return }
+        guard !closing, subscribed else { return }
+        followIfNeeded()
+        guard !pollInFlight else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         let elapsed = seenGeneration == nil ? TimeInterval.infinity : TimeInterval(now - lastPoll) / 1e9
         let generation = changes?.generation ?? 0
@@ -262,6 +277,83 @@ final class EventStream {
         pollTimer?.cancel(); pollTimer = nil
         pollContext?.cancel(); pollContext = nil
         if let changeObserver { changes?.removeObserver(changeObserver); self.changeObserver = nil }
+        follower?.stop(); follower = nil
+    }
+
+    // MARK: Streamed text
+
+    /// Draft text is sent at most this often, appended to what the app already has.
+    static let draftInterval: TimeInterval = 0.1
+    /// A longer answer stops growing in the draft; the transcript still carries all of it.
+    static let draftLimit = 262_144
+    /// A channel that is not running, or that dropped the stream, is tried again after this.
+    static let followRetryInterval: TimeInterval = 5
+
+    private func followIfNeeded() {
+        guard follower == nil, let channelEndpoint else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let lastFollowAttempt, TimeInterval(now - lastFollowAttempt) / 1e9 < Self.followRetryInterval { return }
+        lastFollowAttempt = now
+        guard let endpoint = channelEndpoint(sessionID) else { return }
+        follower = ChannelTextFollower(endpoint: endpoint, handler: { [weak self] event in
+            self?.queue.async { [weak self] in self?.receiveText(event) }
+        }, finished: { [weak self] in
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.follower = nil
+                self.settleDraft()
+            }
+        })
+    }
+
+    private func receiveText(_ event: ChannelTextFollower.Event) {
+        guard !closing else { return }
+        switch event {
+        case .delta(let text):
+            if draftID == nil {
+                draftCount += 1
+                draftID = "draft-\(epoch)-\(draftCount)"
+                draftAnnounced = false
+                draftBytes = 0
+            }
+            guard draftBytes < Self.draftLimit else { return }
+            draftBytes += text.utf8.count
+            pendingDraft += text
+            if !draftFlushScheduled {
+                draftFlushScheduled = true
+                queue.asyncAfter(deadline: .now() + Self.draftInterval) { [weak self] in
+                    self?.draftFlushScheduled = false
+                    self?.flushDraft()
+                }
+            }
+        case .settled:
+            settleDraft()
+        }
+    }
+
+    /// The first piece of a draft replaces any row of that id; later pieces append to it.
+    private func flushDraft() {
+        guard !closing, receivedEnvelope, let draftID, !pendingDraft.isEmpty else { return }
+        sendDraft(kind: draftAnnounced ? "draft-append" : "draft", id: draftID, text: pendingDraft)
+        draftAnnounced = true
+        pendingDraft = ""
+    }
+
+    /// The app keeps a settled draft until its transcript holds the durable message.
+    private func settleDraft() {
+        flushDraft()
+        if let draftID, draftAnnounced, !closing { sendDraft(kind: "draft-end", id: draftID, text: "") }
+        draftID = nil
+        draftAnnounced = false
+        pendingDraft = ""
+    }
+
+    private func sendDraft(kind: String, id: String, text: String) {
+        let envelope: [String: Any] = ["version": 1, "type": "event", "sessionID": sessionID, "epoch": epoch,
+                                       "sequence": sequence + 1, "kind": kind,
+                                       "payload": ["event": ["id": id, "role": "assistant", "tool": "", "text": text]]]
+        do { consumeLine(try JSONSerialization.data(withJSONObject: envelope)) }
+        catch { fail("Could not encode streamed text.") }
     }
 
     func stop() {

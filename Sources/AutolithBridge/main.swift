@@ -260,6 +260,7 @@ final class Client {
                         self.finished = true
                         let stream = EventStream(connection: self.connection, queue: queue, backend: backend,
                                                  changes: managedBackend.changes,
+                                                 channelEndpoint: managedBackend.usesWorld ? { managedBackend.channelEndpoint($0) } : nil,
                                                  receiptRevision: { messageService.outbox.revision }) { streamSlots.signal() }
                         self.stream = stream
                         let remainder = Data(self.data.dropFirst(upgrade.consumedBytes))

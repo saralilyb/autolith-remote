@@ -118,6 +118,11 @@ struct ConversationView: View {
                         .modifier(AutolithMessageAnnotation(connection: connection, host: connection.host, sessionID: session.id, event: event))
                         .id(event.id)
                 }
+                // The reply as it streams in, until the transcript holds the finished message.
+                if historyRange.upperBound >= eventIDs.count, let draft = connection.visibleDraft(for: session.id) {
+                    ConversationEventView(event: draft, presentation: EventPresentation(draft), controlsEnabled: false)
+                        .id(draft.id)
+                }
                 if historyRange.upperBound < eventIDs.count {
                     HStack {
                         Button("Show newer messages") {

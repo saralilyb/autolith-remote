@@ -22,16 +22,26 @@ The bridge follows the world server's change feed, the read-only `:watch-world` 
 
 A snapshot carries `version: 1`, `type: "snapshot"`, `sessionID`, `epoch`, `sequence`, `status`, `transcriptRevision`, and `activity: []`. The first request of a subscription always sends one; later requests send one only when status or revision differ from the last. The revision includes durable outbox and read-state changes. The client synchronizes history when this revision changes or a new stream epoch starts. Legacy snapshots without a revision still trigger synchronization. Sequence numbers start at 1 and increase within the connection's epoch.
 
-The current implementation supplies session status rather than token or tool activity. Fetch conversation history separately through RPC. The client supports additional event envelope types for compatibility, but the bridge emits snapshots.
+Fetch conversation history separately through RPC.
+
+## Streamed text
+
+While a session's channel runs, the bridge also attaches to it as a structured client that only listens (`:approves-p nil`, no evaluation, no presentation), using the channel's loopback port and token from `<state-root>/world/endpoints/channels/<id>.sexp`. It forwards the assistant's `(:text :delta ...)` packets as events whose payload `event` has `role: "assistant"` and a draft `id`:
+
+- `kind: "draft"` starts a draft row with `text`.
+- `kind: "draft-append"` appends `text` to the row with that `id`.
+- `kind: "draft-end"` marks it complete, once the text is a durable record or the channel's work finished.
+
+Pieces are sent at most every 100 ms and a draft stops growing at 256 KiB. The app keeps a completed draft below the transcript until the transcript shows a message beginning with the same text, or for 20 seconds. A channel that is not running, or that drops the stream, is tried again after 5 seconds. Clients that ignore unknown kinds see only snapshots.
 
 A missing session or backend failure produces an error and closes the connection. Error text is bounded to 4,096 characters.
 
 ## Limits and lifecycle
 
-The bridge admits four simultaneous streams separately from HTTP operation slots. Incoming WebSocket messages are limited to 8,192 bytes and pending sends to 2 MiB. Closing a stream cancels its timer, its change-feed observer and its outstanding backend request context.
+The bridge admits four simultaneous streams separately from HTTP operation slots. Incoming WebSocket messages are limited to 8,192 bytes and pending sends to 2 MiB. Closing a stream cancels its timer, its change-feed observer, its channel client and its outstanding backend request context.
 
 The bridge sends pings every 15 seconds and closes connections whose last matching pong is over 45 seconds old. The app closes its socket in the background and reconnects in the foreground with retry delays bounded at 30 seconds.
 
 ## Validation
 
-Run `swift test`. Event-stream tests cover subscription validation, authentication and Origin rejection, upgrade-byte handoff, successive polling snapshots with a stable epoch, independent stream admission, HTTP connection reuse, and the world change feed's endpoint record, request frame, notices and refusal. Client tests cover revision-based invalidation, replacement snapshots, sequence gaps and epoch changes, compatibility events, and activity bounds.
+Run `swift test`. Event-stream tests cover subscription validation, authentication and Origin rejection, upgrade-byte handoff, successive polling snapshots with a stable epoch, independent stream admission, HTTP connection reuse, the world change feed's endpoint record, request frame, notices and refusal, and the channel text stream's character-counted frames and packets. Client tests cover revision-based invalidation, replacement snapshots, sequence gaps and epoch changes, compatibility events, activity bounds, and drafts.

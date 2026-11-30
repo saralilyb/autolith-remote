@@ -19,24 +19,73 @@ final class WorldChangeFeedTests: XCTestCase {
 
     func testEndpointRecord() throws {
         let valid = try record()
-        XCTAssertEqual(try WorldChangeFeed.endpoint(valid, processAlive: { $0 == 42 }),
-                       WorldChangeFeed.Endpoint(port: 60170, token: token))
-        XCTAssertThrowsError(try WorldChangeFeed.endpoint(valid, processAlive: { _ in false }))
+        XCTAssertEqual(try DaemonConnection.endpoint(valid, processAlive: { $0 == 42 }),
+                       DaemonConnection.Endpoint(port: 60170, token: token))
+        XCTAssertThrowsError(try DaemonConnection.endpoint(valid, processAlive: { _ in false }))
         for invalid in [try record(address: "0.0.0.0"), try record(port: "70000"), try record(token: "short"),
                         try record(token: token + "-x"), try record(pid: nil)] {
-            XCTAssertThrowsError(try WorldChangeFeed.endpoint(invalid, processAlive: { _ in true }))
+            XCTAssertThrowsError(try DaemonConnection.endpoint(invalid, processAlive: { _ in true }))
+        }
+        // SBCL writes the token as a typed base string.
+        let typed = try ManagementForm.parse(Data("(:LOCALGROUP-ENDPOINT :PID 42 :ADDRESS \"127.0.0.1\" :PORT 60966 :TOKEN #A((32) BASE-CHAR . \"\(token)\"))".utf8))
+        XCTAssertEqual(try DaemonConnection.endpoint(typed, processAlive: { _ in true }).token, token)
+    }
+
+    func testChannelRecordNamesOnlyPlainIdentifiers() {
+        let root = URL(fileURLWithPath: "/state/autolith")
+        XCTAssertEqual(DaemonConnection.channelRecord(stateRoot: root, channel: "i5DFXHX")?.path,
+                       "/state/autolith/world/endpoints/channels/i5DFXHX.sexp")
+        for channel in ["", "../world", "a/b", "x.sexp", String(repeating: "a", count: 65)] {
+            XCTAssertNil(DaemonConnection.channelRecord(stateRoot: root, channel: channel), channel)
         }
     }
 
     func testRequestFrame() {
-        let frame = String(decoding: WorldChangeFeed.frame(WorldChangeFeed.request(token: token)), as: UTF8.self)
+        let frame = String(decoding: DaemonConnection.frame(WorldChangeFeed.request(token: token)), as: UTF8.self)
         let header = frame.prefix { $0 != "\n" }
         let payload = frame.dropFirst(header.count + 1)
-        XCTAssertEqual(Int(header), payload.utf8.count)
+        XCTAssertEqual(Int(header), payload.unicodeScalars.count)
         XCTAssertEqual(try ManagementForm.parse(Data(payload.utf8)),
                        .list([.atom(":world-terminal-request"), .atom(":version"), .atom("1"), .atom(":token"), .string(token),
                               .atom(":operation"), .atom(":watch-world"),
                               .atom(":arguments"), .list([.atom(":name"), .string("autolith-bridge"), .atom(":approves-p"), .atom("nil")])]))
+        XCTAssertEqual(DaemonConnection.frame("(\"é🙂\")"), Data("6\n(\"é🙂\")".utf8))
+    }
+
+    func testTextEvents() {
+        XCTAssertEqual(ChannelTextFollower.event("(:TEXT :DELTA \"Hello \\\"you\\\"\" :SEQUENCE 3 :RECORD-SEQUENCE 1)"), .delta("Hello \"you\""))
+        XCTAssertEqual(ChannelTextFollower.event("(:TEXT :DELTA #A((2) BASE-CHAR . \"ok\") :SEQUENCE 4)"), .delta("ok"))
+        XCTAssertEqual(ChannelTextFollower.event("(:RECORD :RECORD (:PROVIDER-ITEM :SEQ 9 :WIRE-JSON \"{}\") :SEQUENCE 5)"), .settled)
+        XCTAssertEqual(ChannelTextFollower.event("(:WORK-FINISHED :KIND :SUBMIT :OUTCOME :DONE :IDLE-P T :SEQUENCE 6)"), .settled)
+        XCTAssertNil(ChannelTextFollower.event("(:RECORD :RECORD (:CONTEXT-USAGE :SEQ 10) :SEQUENCE 7)"))
+        XCTAssertNil(ChannelTextFollower.event("(:STATUS :STATUS :PROVIDER-PROGRESS :DETAILS NIL :SEQUENCE 8)"))
+        XCTAssertNil(ChannelTextFollower.event("(:TEXT :DELTA #S(unreadable))"))
+    }
+
+    func testFollowsChannelTextWithCharacterCountedFrames() throws {
+        let server = try LoopbackServer()
+        defer { server.stop() }
+        server.serve { socket in
+            let request = try server.receiveFrame(socket)
+            XCTAssertTrue(request.contains(":operation :client") && request.contains(":approves-p nil"), request)
+            let delta = "(:TEXT :DELTA \"Grüße 🙂\" :SEQUENCE 2)"
+            let frame = Array("\(delta.unicodeScalars.count)\n\(delta)".utf8)
+            try server.writeFrames(socket, ["(:ATTACHED :SESSION-ID \"s\")"])
+            // Split inside the emoji's UTF-8 bytes.
+            let split = frame.count - 2
+            try server.write(socket, bytes: Array(frame[..<split]))
+            try server.write(socket, bytes: Array(frame[split...]))
+            try server.writeFrames(socket, ["(:RECORD :RECORD (:CONTEXT-USAGE :SEQ 1))", "(:RECORD :RECORD (:PROVIDER-ITEM :SEQ 2))"])
+        }
+        let lock = NSLock()
+        var events: [ChannelTextFollower.Event] = []
+        var done = false
+        let follower = ChannelTextFollower(endpoint: .init(port: server.port, token: token), handler: { event in
+            lock.lock(); events.append(event); lock.unlock()
+        }, finished: { lock.lock(); done = true; lock.unlock() })
+        try wait("the stream to end") { lock.lock(); defer { lock.unlock() }; return done }
+        follower.stop()
+        XCTAssertEqual(events, [.delta("Grüße 🙂"), .settled])
     }
 
     func testFollowsChangesUntilTheWorldCloses() throws {
@@ -140,13 +189,21 @@ private final class LoopbackServer {
     }
 
     func write(_ socket: Int32, _ text: String) throws {
-        let bytes = Array(text.utf8)
+        try write(socket, bytes: Array(text.utf8))
+    }
+
+    func write(_ socket: Int32, bytes: [UInt8]) throws {
         #if canImport(Darwin)
         let written = Darwin.send(socket, bytes, bytes.count, 0)
         #else
         let written = Glibc.send(socket, bytes, bytes.count, Int32(MSG_NOSIGNAL))
         #endif
         guard written == bytes.count else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    }
+
+    /// Writes PACKETS as daemon frames in one send, counting Unicode characters as SBCL does.
+    func writeFrames(_ socket: Int32, _ packets: [String]) throws {
+        try write(socket, packets.map { "\($0.unicodeScalars.count)\n\($0)" }.joined())
     }
 
     func stop() { close(listener) }

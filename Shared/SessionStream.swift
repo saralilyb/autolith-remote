@@ -39,7 +39,12 @@ struct SessionStream: Sendable {
     private(set) var transcriptChanged = false
     private(set) var statusChanged = false
     private(set) var activityChanged = false
+    /// The assistant text streaming now. It stays after it ends until the transcript shows the durable message.
+    private(set) var draft: Event?
+    private(set) var draftEnded = false
+    private(set) var draftChanged = false
     private var transcriptRevision: String?
+    static let draftLimit = 262_144
 
     init(sessionID: String) {
         self.sessionID = sessionID
@@ -49,6 +54,7 @@ struct SessionStream: Sendable {
         transcriptChanged = false
         statusChanged = false
         activityChanged = false
+        draftChanged = false
         guard data.count <= 1_048_576 else { throw SessionStreamError.invalidEnvelope }
         let message = try JSONDecoder().decode(Envelope.self, from: data)
         guard message.version == 1, message.sessionID == sessionID else { throw SessionStreamError.invalidEnvelope }
@@ -73,12 +79,46 @@ struct SessionStream: Sendable {
             if sequence <= cursor.sequence { return false }
             guard cursor.sequence < Int.max, sequence == cursor.sequence + 1 else { return try resnapshot() }
             guard message.kind != nil else { throw SessionStreamError.invalidEnvelope }
-            if let status = message.payload?.status { self.status = status; statusChanged = true }
-            if let event = message.payload?.event { upsert(event); activityChanged = true }
+            if let kind = message.kind, kind.hasPrefix("draft") {
+                try receiveDraft(kind: kind, event: message.payload?.event)
+            } else {
+                if let status = message.payload?.status { self.status = status; statusChanged = true }
+                if let event = message.payload?.event { upsert(event); activityChanged = true }
+            }
             transcriptChanged = message.kind == "transcript-changed"
         } else { throw SessionStreamError.invalidEnvelope }
         cursor = SessionStreamCursor(epoch: epoch, sequence: sequence)
         return true
+    }
+
+    /// `draft` starts a row, `draft-append` extends the row of that id, `draft-end` marks it complete.
+    private mutating func receiveDraft(kind: String, event: Event?) throws {
+        guard let event else { throw SessionStreamError.invalidEnvelope }
+        func bounded(_ text: String) -> String { String(decoding: text.utf8.prefix(Self.draftLimit), as: UTF8.self) }
+        switch kind {
+        case "draft":
+            draft = Event(id: event.id, role: "assistant", tool: "", text: bounded(event.text), timestamp: event.timestamp)
+            draftEnded = false
+        case "draft-append":
+            guard let current = draft, current.id == event.id, !draftEnded else { return }
+            draft = Event(id: current.id, role: current.role, tool: "", text: bounded(current.text + event.text), timestamp: current.timestamp)
+        case "draft-end":
+            guard draft?.id == event.id, !draftEnded else { return }
+            draftEnded = true
+        default:
+            return
+        }
+        draftChanged = true
+    }
+
+    /// Whether one of the transcript's latest assistant messages begins with DRAFT's text,
+    /// so the durable message can replace the draft row.
+    static func transcript(_ events: [Event], holds draft: Event) -> Bool {
+        let opening = draft.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)
+        guard !opening.isEmpty else { return true }
+        return events.suffix(12).contains {
+            $0.role == "assistant" && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(opening)
+        }
     }
 
     private mutating func resnapshot() throws -> Bool {

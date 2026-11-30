@@ -38,6 +38,9 @@ struct Reply: Codable, Sendable {
     private(set) var streamStatus = "Live activity disconnected"
     private(set) var streamConnected = false
     private(set) var liveEvents: [Event] = []
+    /// The assistant text streaming into the selected session, shown below its transcript.
+    private(set) var liveDraft: Event?
+    private var draftEndedAt: Date?
     private var foreground = false
     private var streamTask: Task<Void, Never>?
     private var transcriptTask: Task<Void, Never>?
@@ -318,6 +321,7 @@ struct Reply: Codable, Sendable {
                 let publication = PerformanceInterval(.publication)
                 self.cached[id] = prepared.snapshot
                 if prepared.changed || self.events[id] == nil { self.events[id] = prepared.snapshot.events; self.scheduleMaintenance() }
+                self.settleDraft(id)
                 publication.finish()
                 self.transcriptRefreshedAt[id] = Date()
                 self.trimCache()
@@ -456,6 +460,7 @@ struct Reply: Codable, Sendable {
         activityPublishTask?.cancel(); activityPublishTask = nil
         transcriptDirty = false
         stream = nil; liveEvents = []; streamConnected = false
+        liveDraft = nil; draftEndedAt = nil
         streamStatus = "Live activity disconnected"
     }
 
@@ -494,6 +499,7 @@ struct Reply: Codable, Sendable {
                         throw error
                     }
                     if self.stream?.activityChanged == true { self.scheduleActivityPublication() }
+                    if self.stream?.draftChanged == true { self.publishDraft(id) }
                     if self.stream?.statusChanged == true, let status = self.stream?.status {
                         if let index = self.sessions.firstIndex(where: { $0.id == id }) {
                             let updated = self.sessions[index].mergingStreamStatus(status)
@@ -557,6 +563,30 @@ struct Reply: Codable, Sendable {
     func visibleLiveEvents(for id: String) -> [Event] {
         guard selection == id, sessions.first(where: { $0.id == id })?.isWorking == true else { return [] }
         return liveEvents.filter { cached[id]?.presentations[$0.id] == nil }
+    }
+
+    func visibleDraft(for id: String) -> Event? {
+        selection == id ? liveDraft : nil
+    }
+
+    private func publishDraft(_ id: String) {
+        let draft = stream?.draft
+        if stream?.draftEnded == true {
+            if draftEndedAt == nil || draft?.id != liveDraft?.id { draftEndedAt = Date() }
+        } else {
+            draftEndedAt = nil
+        }
+        if liveDraft != draft { liveDraft = draft }
+        settleDraft(id)
+    }
+
+    /// A finished draft gives way once the transcript holds its message, or after a while regardless.
+    private func settleDraft(_ id: String) {
+        guard selection == id, let draft = liveDraft, let ended = draftEndedAt else { return }
+        if SessionStream.transcript(events[id] ?? [], holds: draft) || Date().timeIntervalSince(ended) > 20 {
+            liveDraft = nil
+            draftEndedAt = nil
+        }
     }
     func loadCatalog(for session: Session, force: Bool = false) async {
         guard session.isRunning, force || catalogSession != session.id else { return }

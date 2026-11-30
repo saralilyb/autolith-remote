@@ -23,6 +23,42 @@ final class SessionStreamTests: XCTestCase {
         _ = try stream.receive(JSONSerialization.data(withJSONObject: body))
         XCTAssertTrue(stream.transcriptChanged)
     }
+    func testDraftGrowsEndsAndStaysOutOfActivity() throws {
+        var stream = SessionStream(sessionID: "s")
+        _ = try stream.receive(message("snapshot", sequence: 1))
+        func draft(_ kind: String, _ sequence: Int, id: String = "d1", text: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["version": 1, "type": "event", "sessionID": "s", "epoch": "a", "sequence": sequence,
+                                                        "kind": kind, "payload": ["event": ["id": id, "role": "assistant", "tool": "", "text": text]]])
+        }
+        _ = try stream.receive(draft("draft", 2, text: "Hel"))
+        _ = try stream.receive(draft("draft-append", 3, text: "lo ü"))
+        XCTAssertTrue(stream.draftChanged)
+        XCTAssertEqual(stream.draft?.text, "Hello ü")
+        XCTAssertEqual(stream.draft?.role, "assistant")
+        XCTAssertFalse(stream.activity.contains { $0.id == "d1" })
+        // Another draft's pieces do not extend this one.
+        _ = try stream.receive(draft("draft-append", 4, id: "other", text: "!"))
+        XCTAssertFalse(stream.draftChanged)
+        _ = try stream.receive(draft("draft-end", 5, text: ""))
+        XCTAssertTrue(stream.draftEnded)
+        XCTAssertEqual(stream.draft?.text, "Hello ü")
+        // A snapshot keeps the draft; a new one replaces it.
+        _ = try stream.receive(message("snapshot", sequence: 6))
+        XCTAssertEqual(stream.draft?.id, "d1")
+        _ = try stream.receive(draft("draft", 7, id: "d2", text: "Next"))
+        XCTAssertEqual(stream.draft?.text, "Next")
+        XCTAssertFalse(stream.draftEnded)
+    }
+
+    func testTranscriptHoldsDraft() {
+        let draft = Event(id: "d", role: "assistant", tool: "", text: "  Short version: it works.\n\nMore")
+        let held = [Event(id: "1", role: "user", tool: "", text: "hi"),
+                    Event(id: "2", role: "assistant", tool: "", text: "Short version: it works.\n\nMore text and the rest")]
+        XCTAssertTrue(SessionStream.transcript(held, holds: draft))
+        XCTAssertFalse(SessionStream.transcript(Array(held.prefix(1)), holds: draft))
+        XCTAssertFalse(SessionStream.transcript([Event(id: "3", role: "user", tool: "", text: "Short version: it works.")], holds: draft))
+    }
+
     private func message(_ type: String = "event", sequence: Int = 1, epoch: String = "a", id: String = "s", eventID: String = "e", text: String = "hello") throws -> Data {
         var body: [String: Any] = ["version": 1, "type": type, "sessionID": id, "epoch": epoch, "sequence": sequence]
         let event: [String: Any] = ["id": eventID, "role": "tool-progress", "tool": "rlm.infer", "text": text]
