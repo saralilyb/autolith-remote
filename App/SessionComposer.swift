@@ -123,11 +123,8 @@ struct SessionComposer: View {
                       systemImage: "terminal").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(.horizontal, 12).padding(.top, 8)
-            // Extend into the home-indicator area: the 44 pt control row already
-            // centers its labels with room to spare. Keyboard avoidance still applies.
             .padding(.bottom, 4)
             .frame(maxWidth: 900).frame(maxWidth: .infinity)
-            .ignoresSafeArea(.container, edges: .bottom)
             .onAppear { selection = NSRange(location: (draft as NSString).length, length: 0) }
             .sheet(isPresented: $pickingModel) { ModelPicker(connection: connection, session: session) }
     }
@@ -165,6 +162,19 @@ struct SessionComposer: View {
                     await SiriInteractionDonation.sent(text: message, session: session, connection: connection, after: sequence)
                 }
             }
+        }
+    }
+}
+
+extension View {
+    /// Float the composer over the bottom of the conversation. On iOS 26 the
+    /// scroll edge effect then sits behind the glass instead of fading the
+    /// last lines above it.
+    @ViewBuilder func composerBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            safeAreaBar(edge: .bottom, spacing: 0, content: bar)
+        } else {
+            safeAreaInset(edge: .bottom, spacing: 0, content: bar)
         }
     }
 }

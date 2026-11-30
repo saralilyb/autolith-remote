@@ -19,7 +19,8 @@ struct ConversationScrollView<Content: View>: View {
             height = geometry.contentSize.height
             viewport = geometry.visibleRect.height
             top = geometry.visibleRect.minY
-            distance = height - geometry.visibleRect.maxY
+            // The composer floats over the end, so the bottom inset counts as content.
+            distance = height + geometry.contentInsets.bottom - geometry.visibleRect.maxY
         }
     }
 

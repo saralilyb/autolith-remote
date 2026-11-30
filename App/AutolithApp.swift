@@ -130,8 +130,11 @@ struct ConversationView: View {
                 }
             }, followingChanged: { history.setFollowing($0, ids: eventIDs) }, latestRequest: latestRequest)
             .chatTextSize(chatTextSize)
-            SessionComposer(connection: connection, session: session)
+            .composerBar { SessionComposer(connection: connection, session: session) }
         }
+        // Lay the composer out against the screen edge: its 44 pt control row
+        // reaches into the home-indicator area. Keyboard avoidance still applies.
+        .ignoresSafeArea(.container, edges: .bottom)
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
         .onChange(of: eventIDs, initial: true) { _, ids in history.update(ids) }
         .task(id: "\(session.id):\(session.isRunning)") { await connection.loadCatalog(for: session) }
