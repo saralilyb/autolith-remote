@@ -59,6 +59,43 @@ final class SessionStreamTests: XCTestCase {
         XCTAssertFalse(SessionStream.transcript([Event(id: "3", role: "user", tool: "", text: "Short version: it works.")], holds: draft))
     }
 
+    func testApprovalAppearsAndSettles() throws {
+        var stream = SessionStream(sessionID: "s")
+        _ = try stream.receive(message("snapshot", sequence: 1))
+        func approval(_ kind: String, _ sequence: Int, _ fields: [String: Any]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["version": 1, "type": "event", "sessionID": "s", "epoch": "a", "sequence": sequence,
+                                                        "kind": kind, "payload": ["approval": fields]])
+        }
+        let options: [[String: Any]] = [["value": "auto", "description": "classify"], ["value": "once", "description": ""],
+                                        ["value": "full", "description": ""], ["value": "deny", "description": ""]]
+        _ = try stream.receive(approval("approval", 2, ["id": "a1", "kind": "command", "title": "run ls", "entry": "Run ls in /", "options": options]))
+        XCTAssertTrue(stream.approvalChanged)
+        let pending = try XCTUnwrap(stream.approval)
+        XCTAssertEqual(pending.heading, "Run this command?")
+        XCTAssertEqual(pending.primary?.value, "once")
+        XCTAssertEqual(pending.refusal?.value, "deny")
+        XCTAssertEqual(pending.others.map(\.value), ["auto", "full"])
+        // A snapshot on the same stream keeps it; settling another approval does not clear it.
+        _ = try stream.receive(message("snapshot", sequence: 3))
+        _ = try stream.receive(approval("approval-settled", 4, ["id": "other", "value": "once"]))
+        XCTAssertEqual(stream.approval?.id, "a1")
+        _ = try stream.receive(approval("approval-settled", 5, ["id": "a1", "value": ""]))
+        XCTAssertTrue(stream.approvalChanged)
+        XCTAssertNil(stream.approval)
+        XCTAssertThrowsError(try stream.receive(approval("approval", 6, ["id": "a2", "options": []])))
+    }
+
+    func testApprovalEndsWithItsStream() throws {
+        var stream = SessionStream(sessionID: "s")
+        _ = try stream.receive(message("snapshot", sequence: 1))
+        _ = try stream.receive(JSONSerialization.data(withJSONObject: [
+            "version": 1, "type": "event", "sessionID": "s", "epoch": "a", "sequence": 2, "kind": "approval",
+            "payload": ["approval": ["id": "a1", "options": [["value": "deny"]]]]]))
+        XCTAssertEqual(stream.approval?.primary, nil)
+        _ = try stream.receive(message("snapshot", sequence: 1, epoch: "b"))
+        XCTAssertNil(stream.approval)
+    }
+
     private func message(_ type: String = "event", sequence: Int = 1, epoch: String = "a", id: String = "s", eventID: String = "e", text: String = "hello") throws -> Data {
         var body: [String: Any] = ["version": 1, "type": type, "sessionID": id, "epoch": epoch, "sequence": sequence]
         let event: [String: Any] = ["id": eventID, "role": "tool-progress", "tool": "rlm.infer", "text": text]

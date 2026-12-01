@@ -23,6 +23,7 @@ struct Reply: Codable, Sendable {
     var revision: String?; var baseRevision: String?; var eventOrder: [String]?; var notModified: Bool?
     var readIDs: [String]?
     var state: String?; var requestID: String?
+    var accepted: Bool?
 }
 
 @MainActor @Observable final class Connection {
@@ -41,6 +42,9 @@ struct Reply: Codable, Sendable {
     /// The assistant text streaming into the selected session, shown below its transcript.
     private(set) var liveDraft: Event?
     private var draftEndedAt: Date?
+    /// The approval the selected session waits on, answered from its row below the transcript.
+    private(set) var pendingApproval: SessionApproval?
+    private(set) var answeringApproval: String?
     private var foreground = false
     private var streamTask: Task<Void, Never>?
     private var transcriptTask: Task<Void, Never>?
@@ -460,7 +464,7 @@ struct Reply: Codable, Sendable {
         activityPublishTask?.cancel(); activityPublishTask = nil
         transcriptDirty = false
         stream = nil; liveEvents = []; streamConnected = false
-        liveDraft = nil; draftEndedAt = nil
+        liveDraft = nil; draftEndedAt = nil; pendingApproval = nil
         streamStatus = "Live activity disconnected"
     }
 
@@ -500,6 +504,9 @@ struct Reply: Codable, Sendable {
                     }
                     if self.stream?.activityChanged == true { self.scheduleActivityPublication() }
                     if self.stream?.draftChanged == true { self.publishDraft(id) }
+                    if self.stream?.approvalChanged == true, self.pendingApproval != self.stream?.approval {
+                        self.pendingApproval = self.stream?.approval
+                    }
                     if self.stream?.statusChanged == true, let status = self.stream?.status {
                         if let index = self.sessions.firstIndex(where: { $0.id == id }) {
                             let updated = self.sessions[index].mergingStreamStatus(status)
@@ -586,6 +593,25 @@ struct Reply: Codable, Sendable {
         if SessionStream.transcript(events[id] ?? [], holds: draft) || Date().timeIntervalSince(ended) > 20 {
             liveDraft = nil
             draftEndedAt = nil
+        }
+    }
+
+    func visibleApproval(for id: String) -> SessionApproval? {
+        selection == id ? pendingApproval : nil
+    }
+
+    /// The first answer from the app, the computer or another client wins; a late one changes nothing.
+    func answerApproval(_ approval: SessionApproval, value: String, sessionID: String) async {
+        guard answeringApproval == nil else { return }
+        answeringApproval = approval.id
+        defer { answeringApproval = nil }
+        do {
+            let reply = try await call(["operation": "approval-answer", "id": sessionID, "approval": approval.id, "value": value])
+            guard pendingApproval?.id == approval.id else { return }
+            pendingApproval = nil
+            if reply.accepted != true { error = "This request was already answered or is no longer waiting." }
+        } catch {
+            if pendingApproval?.id == approval.id { self.error = error.localizedDescription }
         }
     }
     func loadCatalog(for session: Session, force: Bool = false) async {

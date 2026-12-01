@@ -159,7 +159,19 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
             return try JSONSerialization.data(withJSONObject: WorkspaceBrowser.listing(path: object["path"] as? String))
         }
         if object["operation"] as? String == "capabilities" {
-            return try JSONSerialization.data(withJSONObject: ["pushEnabled": pushService.enabled, "eventStreamVersion": 1, "transcriptSyncVersion": 1, "backendTransport": "management-rpc", "idleShutdownSupported": false])
+            return try JSONSerialization.data(withJSONObject: ["pushEnabled": pushService.enabled, "eventStreamVersion": 1, "transcriptSyncVersion": 1, "backendTransport": "management-rpc", "idleShutdownSupported": false, "approvals": managedBackend.usesWorld])
+        }
+        if object["operation"] as? String == "approval-answer" {
+            try context.check()
+            guard let id = object["id"] as? String, let approval = object["approval"] as? String, let value = object["value"] as? String,
+                  (1...256).contains(approval.utf8.count), (1...64).contains(value.utf8.count) else {
+                throw BridgeError.invalid("An answer names the session, the approval and the choice.")
+            }
+            guard managedBackend.usesWorld, let endpoint = managedBackend.channelEndpoint(id) else {
+                throw BridgeError.invalid("This session is not running.")
+            }
+            let accepted = try ChannelTextFollower.answer(endpoint: endpoint, approval: approval, value: value)
+            return try JSONSerialization.data(withJSONObject: ["ok": true, "accepted": accepted])
         }
         if object["operation"] as? String == "activity-register" {
             try pushService.register(object, beforeMutation: { try context.check() })

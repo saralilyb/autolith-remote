@@ -100,6 +100,8 @@ Other flakes can use `inputs.autolith-remote.packages.${system}.autolith-bridge`
 
 ## Sessions and permissions
 
+While a running session is open in the app, a session in ask mode asks the app before it runs a command: the request appears above the message field with Allow once, Deny and a menu of the session-wide choices. The first answer wins, so a terminal on the computer can still answer it too. When the app leaves the session, requests nobody else can answer are refused. See [WEBSOCKET.md](WEBSOCKET.md#approvals).
+
 Recent transcripts appear immediately from a protected local cache while the computer validates their content revision. The cache retains up to 12 conversations, targets 32 MiB in memory, and caps its atomic disk snapshot at 64 MiB. Cache files are excluded from backups and separated by authenticated endpoint. Cached content can be viewed offline; the computer remains authoritative when connected.
 
 `transcript-sync` caches the history projection against all replay segments' file identities, sizes, nanosecond modification/change times, and the Lisp results a new session holds before its first prompt. A full read is retained only if its source is stable before and after the read. Outbox and read-state revisions invalidate the decorated snapshot independently. Unchanged requests return without rereading, decorating, or hashing history. A known older content revision receives changed messages plus the authoritative ID order; unknown revisions receive a full replacement. Edits, deletions, reordering, and truncation therefore replace stale history. Deleted sessions are removed from memory and disk, and invalidated requests cannot restore them. Periodic reconciliation still catches edits made outside the running session.

@@ -26,7 +26,7 @@ Fetch conversation history separately through RPC.
 
 ## Streamed text
 
-While a session's channel runs, the bridge also attaches to it as a structured client that only listens (`:approves-p nil`, no evaluation, no presentation), using the channel's loopback port and token from `<state-root>/world/endpoints/channels/<id>.sexp`. It forwards the assistant's `(:text :delta ...)` packets as events whose payload `event` has `role: "assistant"` and a draft `id`:
+Once the app has its first snapshot and while the session's channel runs, the bridge also attaches to it as a structured client that answers approvals but evaluates and presents nothing (`:approves-p t`), using the channel's loopback port and token from `<state-root>/world/endpoints/channels/<id>.sexp`. It forwards the assistant's `(:text :delta ...)` packets as events whose payload `event` has `role: "assistant"` and a draft `id`:
 
 - `kind: "draft"` starts a draft row with `text`.
 - `kind: "draft-append"` appends `text` to the row with that `id`.
@@ -34,6 +34,11 @@ While a session's channel runs, the bridge also attaches to it as a structured c
 
 Pieces are sent at most every 100 ms and a draft stops growing at 256 KiB. The app keeps a completed draft below the transcript until the transcript shows a message beginning with the same text, or for 20 seconds. A channel that is not running, or that drops the stream, is tried again after 5 seconds. Clients that ignore unknown kinds see only snapshots.
 
+## Approvals
+
+While that client is attached, a session in ask mode asks before running a command or an unsandboxed tool call instead of classifying it on its own. Each request arrives as an event of `kind: "approval"` whose payload `approval` has an `id`, a `kind` such as `command` or `external-tool`, a `title`, an `entry` describing the request, and `options`, each with a `value` and a `description` (for a command: `auto`, `once`, `always`, `sandbox` when available, `full` and `deny`). `kind: "approval-settled"` carries the `id` and the chosen `value`, empty when the request was dismissed, and follows whichever answer won: from the app, a terminal on the computer or another client.
+
+Answer with RPC, `{"operation": "approval-answer", "id": SESSION, "approval": ID, "value": VALUE}`. The bridge sends it over a short connection of its own and replies `{"ok": true, "accepted": BOOL}`; `accepted` is false when the request was already settled or does not offer that value. When the stream's client detaches, for example because the app went to the background, the channel stops waiting on it: a request nobody else can answer is refused, and the app receives `approval-settled` with an empty value. `capabilities` reports `approvals: true` when the bridge can do this.
 A missing session or backend failure produces an error and closes the connection. Error text is bounded to 4,096 characters.
 
 ## Limits and lifecycle

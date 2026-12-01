@@ -135,7 +135,16 @@ struct ConversationView: View {
                 }
             }, followingChanged: { history.setFollowing($0, ids: eventIDs) }, latestRequest: latestRequest)
             .chatTextSize(chatTextSize)
-            .composerBar { SessionComposer(connection: connection, session: session) }
+            .composerBar {
+                VStack(spacing: 0) {
+                    if let approval = connection.visibleApproval(for: session.id) {
+                        ApprovalCard(approval: approval, answering: connection.answeringApproval == approval.id) { value in
+                            Task { await connection.answerApproval(approval, value: value, sessionID: session.id) }
+                        }
+                    }
+                    SessionComposer(connection: connection, session: session)
+                }
+            }
         }
         // Lay the composer out against the screen edge: its 44 pt control row
         // reaches into the home-indicator area. Keyboard avoidance still applies.

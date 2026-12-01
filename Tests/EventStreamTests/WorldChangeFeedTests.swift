@@ -62,12 +62,39 @@ final class WorldChangeFeedTests: XCTestCase {
         XCTAssertNil(ChannelTextFollower.event("(:TEXT :DELTA #S(unreadable))"))
     }
 
-    func testFollowsChannelTextWithCharacterCountedFrames() throws {
+    func testApprovalEvents() {
+        let packet = "(:APPROVAL :ID \"a1\" :KIND :COMMAND :TITLE \"run ls\" :ENTRY \"Run ls in /tmp/\" :OPTIONS ((:VALUE \"once\" :DESCRIPTION \"allow this command once\") (:VALUE \"deny\" :DESCRIPTION NIL)) :SEQUENCE 3)"
+        XCTAssertEqual(ChannelTextFollower.event(packet), .approval(.init(
+            id: "a1", kind: "command", title: "run ls", entry: "Run ls in /tmp/",
+            options: [.init(value: "once", description: "allow this command once"), .init(value: "deny", description: "")])))
+        XCTAssertNil(ChannelTextFollower.event("(:APPROVAL :ID \"a1\" :KIND :COMMAND :OPTIONS NIL)"))
+        XCTAssertEqual(ChannelTextFollower.event("(:APPROVAL-SETTLED :ID \"a1\" :VALUE \"once\" :SEQUENCE 4)"), .approvalSettled(id: "a1", value: "once"))
+        XCTAssertEqual(ChannelTextFollower.event("(:APPROVAL-SETTLED :ID \"a1\" :VALUE NIL :SEQUENCE 4)"), .approvalSettled(id: "a1", value: ""))
+        XCTAssertEqual(ChannelTextFollower.answerPacket(id: 1, approval: "a\"1", value: "once"),
+                       "(:answer :id 1 :approval \"a\\\"1\" :value \"once\")")
+    }
+
+    func testAnswersOverItsOwnConnection() throws {
         let server = try LoopbackServer()
         defer { server.stop() }
         server.serve { socket in
             let request = try server.receiveFrame(socket)
             XCTAssertTrue(request.contains(":operation :client") && request.contains(":approves-p nil"), request)
+            try server.writeFrames(socket, ["(:ATTACHED :SESSION-ID \"s\")"])
+            let answer = try server.receiveFrame(socket)
+            XCTAssertEqual(answer, "(:answer :id 1 :approval \"a1\" :value \"once\")")
+            try server.writeFrames(socket, ["(:TEXT :DELTA \"x\")", "(:APPROVAL-SETTLED :ID \"a1\" :VALUE \"once\")",
+                                            "(:REPLY :ID 1 :OK T :ACCEPTED-P T)"])
+        }
+        XCTAssertTrue(try ChannelTextFollower.answer(endpoint: .init(port: server.port, token: token), approval: "a1", value: "once"))
+    }
+
+    func testFollowsChannelTextWithCharacterCountedFrames() throws {
+        let server = try LoopbackServer()
+        defer { server.stop() }
+        server.serve { socket in
+            let request = try server.receiveFrame(socket)
+            XCTAssertTrue(request.contains(":operation :client") && request.contains(":approves-p t"), request)
             let delta = "(:TEXT :DELTA \"Grüße 🙂\" :SEQUENCE 2)"
             let frame = Array("\(delta.unicodeScalars.count)\n\(delta)".utf8)
             try server.writeFrames(socket, ["(:ATTACHED :SESSION-ID \"s\")"])

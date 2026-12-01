@@ -19,7 +19,7 @@ enum SessionStreamError: LocalizedError {
 /// Ephemeral activity is separate from the durable HTTP transcript.
 struct SessionStream: Sendable {
     struct Envelope: Decodable {
-        struct Payload: Decodable { var event: Event?; var status: Session? }
+        struct Payload: Decodable { var event: Event?; var status: Session?; var approval: SessionApproval? }
         let version: Int
         let type: String
         let sessionID: String
@@ -43,6 +43,9 @@ struct SessionStream: Sendable {
     private(set) var draft: Event?
     private(set) var draftEnded = false
     private(set) var draftChanged = false
+    /// The approval the session waits on while this stream is connected.
+    private(set) var approval: SessionApproval?
+    private(set) var approvalChanged = false
     private var transcriptRevision: String?
     static let draftLimit = 262_144
 
@@ -55,6 +58,7 @@ struct SessionStream: Sendable {
         statusChanged = false
         activityChanged = false
         draftChanged = false
+        approvalChanged = false
         guard data.count <= 1_048_576 else { throw SessionStreamError.invalidEnvelope }
         let message = try JSONDecoder().decode(Envelope.self, from: data)
         guard message.version == 1, message.sessionID == sessionID else { throw SessionStreamError.invalidEnvelope }
@@ -67,6 +71,8 @@ struct SessionStream: Sendable {
         if message.type == "snapshot" {
             guard let status = message.status, let activity = message.activity else { throw SessionStreamError.invalidEnvelope }
             statusChanged = self.status != status
+            // A new bridge stream is a new approving connection; it reports only approvals asked from now on.
+            if cursor?.epoch != epoch, approval != nil { approval = nil; approvalChanged = true }
             self.status = status
             activityChanged = true
             self.activity = []
@@ -81,6 +87,8 @@ struct SessionStream: Sendable {
             guard message.kind != nil else { throw SessionStreamError.invalidEnvelope }
             if let kind = message.kind, kind.hasPrefix("draft") {
                 try receiveDraft(kind: kind, event: message.payload?.event)
+            } else if let kind = message.kind, kind.hasPrefix("approval") {
+                try receiveApproval(kind: kind, approval: message.payload?.approval)
             } else {
                 if let status = message.payload?.status { self.status = status; statusChanged = true }
                 if let event = message.payload?.event { upsert(event); activityChanged = true }
@@ -109,6 +117,24 @@ struct SessionStream: Sendable {
             return
         }
         draftChanged = true
+    }
+
+    /// `approval` asks; `approval-settled` says it was answered here, elsewhere, or dismissed.
+    private mutating func receiveApproval(kind: String, approval received: SessionApproval?) throws {
+        guard let received, !received.id.isEmpty else { throw SessionStreamError.invalidEnvelope }
+        switch kind {
+        case "approval":
+            guard let options = received.options, !options.isEmpty, options.count <= 16 else { throw SessionStreamError.invalidEnvelope }
+            func bounded(_ text: String?) -> String? { text.map { String(decoding: $0.utf8.prefix(16_384), as: UTF8.self) } }
+            approval = SessionApproval(id: received.id, kind: received.kind, title: bounded(received.title),
+                                       entry: bounded(received.entry), options: options)
+        case "approval-settled":
+            guard approval?.id == received.id else { return }
+            approval = nil
+        default:
+            return
+        }
+        approvalChanged = true
     }
 
     /// Whether one of the transcript's latest assistant messages begins with DRAFT's text,

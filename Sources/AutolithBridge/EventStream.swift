@@ -41,6 +41,8 @@ final class EventStream {
     private var draftCount = 0
     private var pendingDraft = ""
     private var draftFlushScheduled = false
+    /// The approval the channel waits on, as last sent to the app.
+    private var pendingApproval: String?
 
     init(connection: BridgeConnection, queue: DispatchQueue, backend: BackendPool, changes: WorldChangeFeed? = nil,
          channelEndpoint: ((String) -> DaemonConnection.Endpoint?)? = nil,
@@ -289,8 +291,9 @@ final class EventStream {
     /// A channel that is not running, or that dropped the stream, is tried again after this.
     static let followRetryInterval: TimeInterval = 5
 
+    /// Attaches once the app has its first snapshot, so every approval asked from then on reaches it.
     private func followIfNeeded() {
-        guard follower == nil, let channelEndpoint else { return }
+        guard follower == nil, receivedEnvelope, let channelEndpoint else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if let lastFollowAttempt, TimeInterval(now - lastFollowAttempt) / 1e9 < Self.followRetryInterval { return }
         lastFollowAttempt = now
@@ -302,6 +305,8 @@ final class EventStream {
                 guard let self else { return }
                 self.follower = nil
                 self.settleDraft()
+                // Without this connection the channel stops waiting on the app's answer.
+                if let id = self.pendingApproval { self.receiveText(.approvalSettled(id: id, value: "")) }
             }
         })
     }
@@ -328,6 +333,14 @@ final class EventStream {
             }
         case .settled:
             settleDraft()
+        case .approval(let approval):
+            pendingApproval = approval.id
+            let options = approval.options.map { ["value": $0.value, "description": $0.description] }
+            sendEvent(kind: "approval", payload: ["approval": ["id": approval.id, "kind": approval.kind, "title": approval.title,
+                                                               "entry": approval.entry, "options": options]])
+        case .approvalSettled(let id, let value):
+            if pendingApproval == id { pendingApproval = nil }
+            sendEvent(kind: "approval-settled", payload: ["approval": ["id": id, "value": value]])
         }
     }
 
@@ -349,11 +362,15 @@ final class EventStream {
     }
 
     private func sendDraft(kind: String, id: String, text: String) {
+        sendEvent(kind: kind, payload: ["event": ["id": id, "role": "assistant", "tool": "", "text": text]])
+    }
+
+    private func sendEvent(kind: String, payload: [String: Any]) {
+        guard !closing, receivedEnvelope else { return }
         let envelope: [String: Any] = ["version": 1, "type": "event", "sessionID": sessionID, "epoch": epoch,
-                                       "sequence": sequence + 1, "kind": kind,
-                                       "payload": ["event": ["id": id, "role": "assistant", "tool": "", "text": text]]]
+                                       "sequence": sequence + 1, "kind": kind, "payload": payload]
         do { consumeLine(try JSONSerialization.data(withJSONObject: envelope)) }
-        catch { fail("Could not encode streamed text.") }
+        catch { fail("Could not encode a live event.") }
     }
 
     func stop() {
