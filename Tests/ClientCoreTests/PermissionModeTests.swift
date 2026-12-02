@@ -20,7 +20,7 @@ final class PermissionModeTests: XCTestCase {
                 continue
             }
             XCTAssertEqual(mode.argument, argument)
-            XCTAssertEqual(value.commandForPermissions(mode), "(permissions \"\(argument)\")")
+            XCTAssertEqual(value.commandForPermissions(mode), "(permissions :\(argument))")
         }
     }
 

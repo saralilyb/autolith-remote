@@ -32,7 +32,7 @@ struct Session: Codable, Identifiable, Hashable, Sendable {
 
     func commandForPermissions(_ mode: PermissionMode) -> String? {
         guard isRunning else { return nil }
-        return "(permissions \"\(mode.argument)\")"
+        return "(permissions :\(mode.argument))"
     }
 
     func commandForEffort(_ value: String) -> String? {
