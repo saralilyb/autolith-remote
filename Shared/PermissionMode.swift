@@ -16,7 +16,7 @@ enum PermissionMode: String, CaseIterable, Identifiable, Sendable {
     }
     var title: String {
         switch self {
-        case .ask: "Ask on Computer"
+        case .ask: "Ask"
         case .auto: "Automatic"
         case .sandboxed: "Sandboxed"
         case .fullAccess: "Full Access"
@@ -24,7 +24,7 @@ enum PermissionMode: String, CaseIterable, Identifiable, Sendable {
     }
     var explanation: String {
         switch self {
-        case .ask: "Approve protected commands in a controlling terminal on your computer."
+        case .ask: "Ask before protected commands run, here in the app or in a terminal on your computer."
         case .auto: "Let Autolith’s permission classifier choose sandboxed access, full access, or denial for each command."
         case .sandboxed: "Run commands in the workspace sandbox with an isolated network and a read-only host."
         case .fullAccess: "Run commands with your computer’s full user privileges, without approval prompts."

@@ -60,6 +60,8 @@ struct Reply: Codable, Sendable {
     private var commands = SessionCommandState()
     var busy: Bool { creatingSession || selection.map { commands.contains($0) } == true }
     func isBusy(_ id: String) -> Bool { creatingSession || commands.contains(id) }
+    /// The stopped session being served again, by Resume or by sending to it.
+    private(set) var waking: String?
     private(set) var host = UserDefaults.standard.string(forKey: "host") ?? ""
     private(set) var token = ""
     private(set) var refreshing = false
@@ -651,22 +653,37 @@ struct Reply: Codable, Sendable {
         }
         return await control("tell", id: session.id, message: command)
     }
+    /// With `wake`, a stopped session is opened again first, under the same command, so one tap
+    /// both resumes it and delivers the message.
     func control(_ operation: String, id: String, message: String? = nil, photos: [Data] = [],
-                 files: [[String: String]] = []) async -> Bool {
+                 files: [[String: String]] = [], wake: Bool = false) async -> Bool {
         guard !switching, !creatingSession, let command = commands.begin(id) else { return false }
         let captured = context
         defer { commands.finish(id, token: command) }
         do {
-            var payload: [String: Any] = ["operation": operation, "id": id]
+            var target = id
+            if wake {
+                waking = id
+                defer { if waking == id { waking = nil } }
+                target = try await reopen(id, context: captured)
+                guard isCurrent(captured), !Task.isCancelled else { return false }
+            }
+            var payload: [String: Any] = ["operation": operation, "id": target]
             if let message { payload["message"] = message }
             if !photos.isEmpty { payload["photos"] = photos.map { $0.base64EncodedString() } }
             if !files.isEmpty { payload["files"] = files }
             let reply = try await call(payload, context: captured)
             try SiriMessageReceipt.confirmed(reply.ok)
             guard isCurrent(captured), !Task.isCancelled else { return false }
-            reconcileAfterCommand(id: id, context: captured)
+            reconcileAfterCommand(id: target, context: captured)
             return true
         } catch { if isCurrent(captured) { self.error = error.localizedDescription }; return false }
+    }
+    /// Serve a stopped session again; Autolith restores its saved permission mode.
+    private func reopen(_ id: String, context captured: ConnectionContext) async throws -> String {
+        let workspace = sessions.first(where: { $0.id == id })?.workspace ?? ""
+        let reply = try await call(["operation": "resume", "id": id, "workspace": workspace], context: captured)
+        return reply.id ?? id
     }
     func create(workspace: String, permissions: String) async -> Bool {
         guard !switching, !creatingSession else { return false }
@@ -685,11 +702,12 @@ struct Reply: Codable, Sendable {
         guard !switching, !creatingSession, let command = commands.begin(session.id) else { return }
         let captured = context
         defer { commands.finish(session.id, token: command) }
+        waking = session.id
+        defer { if waking == session.id { waking = nil } }
         do {
-            let reply = try await call(["operation": "resume", "id": session.id,
-                                        "workspace": session.workspace, "permissions": "ask"], context: captured)
+            let id = try await reopen(session.id, context: captured)
             guard isCurrent(captured), !Task.isCancelled else { return }
-            selection = reply.id
+            selection = id
             await refresh()
         } catch { if isCurrent(captured) { self.error = error.localizedDescription } }
     }

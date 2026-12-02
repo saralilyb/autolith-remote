@@ -92,11 +92,17 @@ struct ConversationView: View {
     private var historyRange: Range<Int> { history.range(in: eventIDs) }
     var body: some View {
         VStack(spacing: 0) {
-            if !session.isRunning {
+            if connection.waking == session.id {
                 HStack {
-                    Label("Session stopped. Your conversation is saved.", systemImage: "stop.circle")
+                    ProgressView()
+                    Text("Waking session…")
                     Spacer()
-                    Button("Resume session") { Task { await connection.resume(session) } }
+                }.font(.callout).padding()
+            } else if !session.isRunning {
+                HStack {
+                    Label("Asleep. Sending a message wakes it.", systemImage: "moon.zzz")
+                    Spacer()
+                    Button("Wake") { Task { await connection.resume(session) } }
                         .disabled(connection.isBusy(session.id) || !connection.online)
                 }.font(.callout).padding()
             }
@@ -173,9 +179,10 @@ struct ConversationView: View {
                     ShareLink(item: connection.shareText(for: session.id)) {
                         Label("Share conversation", systemImage: "square.and.arrow.up")
                     }
-                    Menu("Permissions: \(session.permissions)") {
-                        Button("Ask on Computer") { setPermissions("ask") }
-                        Button("Automatic approval") { setPermissions("auto") }
+                    Menu("Permissions: \(session.permissionMode?.title ?? session.permissions)") {
+                        ForEach(PermissionMode.allCases) { mode in
+                            Button(mode.title) { setPermissions(mode) }
+                        }
                     }.disabled(!session.isRunning)
                     Button("Stop session", systemImage: "stop.circle", role: .destructive) { stopping = true }.disabled(!session.isRunning)
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -189,8 +196,8 @@ struct ConversationView: View {
         let captured = connection.context
         Task { await connection.updateOutbox(operation, event: event, sessionID: session.id, context: captured) }
     }
-    private func setPermissions(_ mode: String) {
-        Task { _ = await connection.control("tell", id: session.id, message: "/permissions \(mode)") }
+    private func setPermissions(_ mode: PermissionMode) {
+        Task { _ = await connection.selectPermissions(mode, session: session) }
     }
 }
 

@@ -21,9 +21,10 @@ struct SessionComposer: View {
     }
     private var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var hasAttachments: Bool { !photos.isEmpty || !files.isEmpty }
+    /// A stopped session still accepts a message: sending wakes it first.
     private var canSend: Bool {
         (hasText || hasAttachments) && !(lisp && hasAttachments)
-            && session.isRunning && connection.online && !connection.isBusy(session.id)
+            && connection.online && !connection.isBusy(session.id)
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -66,7 +67,7 @@ struct SessionComposer: View {
             .modifier(ComposerInputGlass())
             ComposerGlassGroup {
                 HStack(spacing: 10) {
-                    ComposerPhotoButton(photos: $photos, files: $files, enabled: !lisp && session.isRunning && connection.online)
+                    ComposerPhotoButton(photos: $photos, files: $files, enabled: !lisp && connection.online)
                     HStack(spacing: 12) {
                         Button { pickingModel = true } label: {
                             HStack(spacing: 4) {
@@ -149,12 +150,13 @@ struct SessionComposer: View {
         let attachedFiles = files
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments,
               !(lisp && hasAttachments),
-              session.isRunning, connection.online, !connection.isBusy(session.id) else { return }
+              connection.online, !connection.isBusy(session.id) else { return }
         let donate = !lisp && !message.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
         let sequence = connection.events[session.id]?.compactMap { Int($0.id) }.max() ?? 0
+        let wake = !session.isRunning
         Task {
             if await connection.control("tell", id: session.id, message: message, photos: attached.map(\.jpeg),
-                                        files: attachedFiles.map(\.payload)) {
+                                        files: attachedFiles.map(\.payload), wake: wake) {
                 if draft == message { binding.wrappedValue = ""; selection = NSRange(location: 0, length: 0); editRevision += 1 }
                 photos.removeAll { sent in attached.contains { $0.id == sent.id } }
                 files.removeAll { sent in attachedFiles.contains { $0.id == sent.id } }

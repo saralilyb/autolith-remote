@@ -73,7 +73,15 @@
                             "model" model
                             "effort" (getf fields :reasoning-effort)
                             "supportedEfforts" (efforts model)
-                            "permissions" "ask" "queued" 0 "jobs" 0)))))
+                             ;; The mode the channel resumes with: its saved one, else Ask.
+                             "permissions" (keyword-text
+                                            (or (ignore-errors
+                                                 (permissions-channel-mode
+                                                  configuration
+                                                  (conversation-pathname-for-id configuration identifier)
+                                                  (getf fields :created-at)))
+                                                ':ask))
+                             "queued" 0 "jobs" 0)))))
        (status-json (identifier &optional channel)
          (let ((live (live-status identifier)))
            (if live (live-json live) (stopped-json identifier channel))))
@@ -324,19 +332,22 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                   ("full" . :full-access) ("full-access" . :full-access))
                            :test #'equal))
                (fail "Invalid permission mode."))))
-       (open-channel (resume-p)
-         (let ((mode (permission-mode)))
-           (if resume-p
-               (let ((identifier (required "id")))
-                 (unless (active-pathname identifier) (fail "Conversation no longer exists."))
-                 (getf (world-call ':open (list :channel identifier :permission-mode mode))
-                       :session-id))
-               (let ((directory (uiop:ensure-directory-pathname (required "workspace"))))
-                 (unless (uiop:directory-exists-p directory)
-                   (fail "Workspace directory does not exist."))
-                 (getf (world-call ':open (list :directory (namestring (truename directory))
-                                                :new-p t :permission-mode mode))
-                       :session-id))))))
+        (open-channel (resume-p)
+          (if resume-p
+              ;; No mode: the channel's saved mode applies, else the world's default.
+              (let ((identifier (required "id")))
+                (unless (active-pathname identifier) (fail "Conversation no longer exists."))
+                (getf (world-call ':open (list :channel identifier)) :session-id))
+              ;; An explicit launch mode is saved with the channel, so it survives
+              ;; the channel closing when idle.
+              (let ((mode (permission-mode))
+                    (directory (uiop:ensure-directory-pathname (required "workspace"))))
+                (unless (uiop:directory-exists-p directory)
+                  (fail "Workspace directory does not exist."))
+                (getf (world-call ':open (list :directory (namestring (truename directory))
+                                               :new-p t :permission-mode mode
+                                               :launch (list :permission-mode mode)))
+                      :session-id)))))
     (json-encode
      (handler-case
        (let ((operation (required "operation")))
