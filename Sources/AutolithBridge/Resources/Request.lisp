@@ -237,10 +237,8 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                  :key #'world-host-channel :test #'equal))))
            (and host (eq (world-host-health host) ':ready) (world-host-application host))))
        (world-channel-p (identifier)
-         (let ((channel (ignore-errors
-                         (world-channel-designated (world-load configuration) configuration
-                                                   identifier :error-p nil))))
-           (and channel (equal (channel-identifier channel) identifier))))
+          (let ((channel (ignore-errors (world-channel-find (world-load configuration) identifier))))
+            (and channel (equal (channel-identifier channel) identifier))))
        (tell (identifier text images)
          ;; IMAGES are local photo files the bridge wrote; Autolith copies them
          ;; into its own store before this returns.
