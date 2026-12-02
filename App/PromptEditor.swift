@@ -13,11 +13,10 @@ struct PromptEditor: UIViewRepresentable {
     final class TextView: UITextView {
         var send: ((String) -> Void)?
         var complete: ((String, NSRange) -> (String, NSRange)?)?
-        var insertingNewline = false
         var replacingText = false
+        // Return inserts a new line like any text view; the send button or Command-Return sends.
         override var keyCommands: [UIKeyCommand]? {
-            [command("\r", [], #selector(submit)), command("\r", .command, #selector(submit)),
-             command("\r", .shift, #selector(newline)), command("\t", [], #selector(acceptCompletion))]
+            [command("\r", .command, #selector(submit)), command("\t", [], #selector(acceptCompletion))]
         }
         private func command(_ input: String, _ flags: UIKeyModifierFlags, _ action: Selector) -> UIKeyCommand {
             let key = UIKeyCommand(input: input, modifierFlags: flags, action: action)
@@ -25,11 +24,6 @@ struct PromptEditor: UIViewRepresentable {
             return key
         }
         @objc private func submit() { if markedTextRange == nil { send?(text) } }
-        @objc private func newline() {
-            insertingNewline = true
-            defer { insertingNewline = false }
-            insertText("\n")
-        }
         @objc private func acceptCompletion() {
             guard let replacement = complete?(text, selectedRange) else { return }
             replacingText = true
@@ -44,11 +38,11 @@ struct PromptEditor: UIViewRepresentable {
         let view = TextView()
         view.delegate = context.coordinator
         view.backgroundColor = .clear
-        view.returnKeyType = .send
+        view.returnKeyType = .default
         view.adjustsFontForContentSizeCategory = false
         view.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
         view.accessibilityLabel = "Prompt or Lisp expression"
-        view.accessibilityHint = "Return sends. Shift Return inserts a new line. Tab accepts a completion."
+        view.accessibilityHint = "Return inserts a new line. Command Return sends. Tab accepts a completion."
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return view
     }
@@ -91,14 +85,6 @@ struct PromptEditor: UIViewRepresentable {
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !applyingUpdate, (textView as? TextView)?.replacingText != true else { return }
             parent.selection = textView.selectedRange
-        }
-        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-            if text == "\n", textView.markedTextRange == nil,
-               (textView as? TextView)?.insertingNewline != true {
-                parent.send(textView.text)
-                return false
-            }
-            return true
         }
     }
 }
