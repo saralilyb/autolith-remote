@@ -1,5 +1,5 @@
 ;; Evaluated as one lexical form through the world server's authenticated
-;; management REPL (verified against Autolith 0.72). Sessions are the person's
+;; management REPL (verified against Autolith 0.72.2 and 0.73.2). Sessions are the person's
 ;; channels in that world. No definitions or observer hooks are installed.
 (let* ((request (json-decode __REQUEST_JSON__))
        (configuration (configuration-create :defer-provider-validation-p t))
