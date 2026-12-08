@@ -634,8 +634,7 @@ struct Reply: Codable, Sendable {
         }
     }
     func selectModel(_ model: ModelOption, session: Session) async -> Bool {
-        let escaped = model.id.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        return await control("tell", id: session.id, message: "/model \"\(escaped)\"")
+        await control("tell", id: session.id, message: Session.commandForModel(model.id))
     }
     func selectEffort(_ effort: String, session: Session) async -> Bool {
         guard let current = sessions.first(where: { $0.id == session.id }),

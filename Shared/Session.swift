@@ -35,10 +35,19 @@ struct Session: Codable, Identifiable, Hashable, Sendable {
         return "(permissions :\(mode.argument))"
     }
 
+    /// Autolith has no slash commands: a leading slash is sent to the model as prose.
+    /// Model and effort changes are Lisp command forms with string arguments.
+    static func commandForModel(_ id: String) -> String {
+        "(model \(lispString(id)))"
+    }
+
     func commandForEffort(_ value: String) -> String? {
         guard isRunning, !value.isEmpty, supportedEfforts?.contains(value) == true else { return nil }
-        let escaped = value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        return "/effort \"\(escaped)\""
+        return "(effort \(Session.lispString(value)))"
+    }
+
+    static func lispString(_ value: String) -> String {
+        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 }
 

@@ -20,7 +20,7 @@ final class SessionEffortTests: XCTestCase {
         let value = try session(#", "effort":"high","supportedEfforts":["low","high"]"#)
         XCTAssertEqual(value.effort, "high")
         XCTAssertEqual(value.supportedEfforts, ["low", "high"])
-        XCTAssertEqual(value.commandForEffort("low"), #"/effort "low""#)
+        XCTAssertEqual(value.commandForEffort("low"), #"(effort "low")"#)
         XCTAssertNil(value.commandForEffort("max"))
         XCTAssertNil(value.commandForEffort(""))
         let decoded = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(value))
@@ -30,8 +30,9 @@ final class SessionEffortTests: XCTestCase {
     func testEffortCommandEscapesQuotedArguments() throws {
         var value = try session()
         value.supportedEfforts = ["quoted\"value", "back\\slash"]
-        XCTAssertEqual(value.commandForEffort("quoted\"value"), #"/effort "quoted\"value""#)
-        XCTAssertEqual(value.commandForEffort("back\\slash"), #"/effort "back\\slash""#)
+        XCTAssertEqual(value.commandForEffort("quoted\"value"), #"(effort "quoted\"value")"#)
+        XCTAssertEqual(value.commandForEffort("back\\slash"), #"(effort "back\\slash")"#)
+        XCTAssertEqual(Session.commandForModel("claude-code/claude-sonnet-5-5"), #"(model "claude-code/claude-sonnet-5-5")"#)
     }
 
     func testStoppedSessionsDoNotSendEffortChanges() {
