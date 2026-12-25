@@ -28,21 +28,27 @@ indirect enum ManagementForm: Equatable {
     }
 
     static func quote(_ text: String) -> String {
-        "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        // A quote followed by a combining mark is still a Lisp delimiter.
+        var result = "\""
+        for scalar in text.unicodeScalars {
+            if scalar == "\\" || scalar == "\"" { result += "\\" }
+            result.unicodeScalars.append(scalar)
+        }
+        return result + "\""
     }
 
-    static func parse(_ data: Data) throws -> ManagementForm {
+    static func parse(_ data: Data, world: Bool = false) throws -> ManagementForm {
         guard let text = String(data: data, encoding: .utf8), data.count <= 33_554_432 else {
             throw BridgeError.invalid("Invalid management frame encoding or size.")
         }
-        let characters = Array(text)
+        let characters = Array(text.unicodeScalars)
         var index = 0, nodes = 0
         func whitespace() { while index < characters.count && [" ", "\n", "\r", "\t"].contains(characters[index]) { index += 1 } }
         func read(_ depth: Int) throws -> ManagementForm {
             nodes += 1; whitespace()
             guard depth < 32, nodes <= 65536, index < characters.count else { throw BridgeError.invalid("Invalid management form.") }
             let character = characters[index]; index += 1
-            if character == "#" {
+            if character == "#", !world {
                 // SBCL prints some simple strings readably as typed arrays.
                 guard index < characters.count, ["a", "A"].contains(characters[index]) else {
                     throw BridgeError.invalid("Unsupported management reader syntax.")
@@ -82,14 +88,18 @@ indirect enum ManagementForm: Equatable {
                     if next == "\"" { return .string(value) }
                     if next == "\\" {
                         guard index < characters.count else { break }
-                        value.append(characters[index]); index += 1
-                    } else { value.append(next) }
+                        value.unicodeScalars.append(characters[index]); index += 1
+                    } else { value.unicodeScalars.append(next) }
                 }
                 throw BridgeError.invalid("Unclosed management string.")
             }
             var atom = String(character)
             while index < characters.count && ![" ", "\n", "\r", "\t", "(", ")"].contains(characters[index]) {
-                atom.append(characters[index]); index += 1
+                atom.unicodeScalars.append(characters[index]); index += 1
+            }
+            if world {
+                guard isWorldAtom(atom) else { throw BridgeError.invalid("Unsupported world syntax.") }
+                return .atom(atom.lowercased())
             }
             guard atom.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: ":abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-+").contains($0) }) else {
                 throw BridgeError.invalid("Unsupported management syntax.")

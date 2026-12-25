@@ -1,39 +1,100 @@
 import Foundation
 import BridgeCore
 
-/// Attaches to one running channel as a structured client that answers approvals but
-/// evaluates and presents nothing. It reports the assistant's text as the provider streams
-/// it, when that text has become a durable record, and each approval the channel asks for.
-/// While it is attached, a channel in ask mode asks before running commands instead of
-/// classifying them itself; the first answer from any client or terminal wins.
+/// Each approval shown by the app has a one-use ID tied to the exact
+/// subscription and interaction revision that supplied its choices.
+final class ApprovalRoutes: @unchecked Sendable {
+    private struct Route {
+        let approval: ChannelTextFollower.Approval
+        weak var follower: ChannelTextFollower?
+    }
+
+    private let lock = NSLock()
+    private var routes: [String: Route] = [:]
+
+    fileprivate func publish(_ approval: ChannelTextFollower.Approval, on follower: ChannelTextFollower) {
+        lock.lock(); defer { lock.unlock() }
+        routes[approval.id] = Route(approval: approval, follower: follower)
+    }
+
+    fileprivate func dismiss(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        routes[id] = nil
+    }
+
+    func answer(channel: String, id: String, value: String, context: BackendRequestContext) throws -> Bool {
+        try context.check()
+        lock.lock()
+        guard let route = routes[id], let follower = route.follower, follower.channel == channel,
+              route.approval.options.contains(where: { $0.value == value }) else {
+            lock.unlock()
+            return false
+        }
+        routes[id] = nil
+        lock.unlock()
+        return try follower.answer(route.approval, value: value, context: context)
+    }
+}
+
+/// A native channel subscription. Its reader owns the draft, interaction
+/// queue and detail requests. Only answer requests cross threads.
 final class ChannelTextFollower: @unchecked Sendable {
     struct Approval: Equatable {
         struct Option: Equatable { let value: String; let description: String }
-        let id: String
+        let id = UUID().uuidString
+        let interaction: String
+        let revision: UInt64
         let kind: String
         let title: String
-        let entry: String
-        let options: [Option]
+        var entry: String
+        var options: [Option]
+        var needsDetail: Bool
     }
 
     enum Event: Equatable {
         case delta(String)
-        /// The streamed text is now part of the transcript, or the work it belonged to ended.
         case settled
         case approval(Approval)
-        /// VALUE is the choice that settled it, empty when it was dismissed or cancelled.
         case approvalSettled(id: String, value: String)
     }
 
+    private final class Answer {
+        let approval: Approval
+        let value: String
+        let done = DispatchSemaphore(value: 0)
+        var accepted: Bool?
+
+        init(_ approval: Approval, _ value: String) {
+            self.approval = approval
+            self.value = value
+        }
+    }
+
+    let channel: String
+    private let approvals: ApprovalRoutes
+    private let handler: (Event) -> Void
     private let lock = NSLock()
     private var connection: DaemonConnection?
     private var stopped = false
+    private var answers: [UInt64: Answer] = [:]
 
-    /// Follows on a thread of its own. HANDLER runs there for each event, then FINISHED once.
-    init(endpoint: DaemonConnection.Endpoint, handler: @escaping (Event) -> Void, finished: @escaping () -> Void) {
+    private var draft = Draft()
+    private var offers: [Approval] = []
+    private var visibleID: String?
+    private var details: [UInt64: String] = [:]
+
+    init(endpoint: DaemonConnection.Endpoint, channel: String, approvals: ApprovalRoutes,
+         handler: @escaping (Event) -> Void, finished: @escaping () -> Void) {
+        self.channel = channel
+        self.approvals = approvals
+        self.handler = handler
         let thread = Thread { [self] in
-            defer { finished() }
-            do { try follow(endpoint, handler: handler) } catch {
+            defer {
+                stop()
+                if let visibleID { approvals.dismiss(visibleID) }
+                finished()
+            }
+            do { try follow(endpoint) } catch {
                 if !isStopped { fputs("Channel stream ended: \(error.localizedDescription)\n", stderr) }
             }
         }
@@ -45,108 +106,230 @@ final class ChannelTextFollower: @unchecked Sendable {
         lock.lock()
         stopped = true
         let connection = self.connection
+        self.connection = nil
+        let waiting = answers
+        answers.removeAll()
         lock.unlock()
         connection?.shutdown()
+        for answer in waiting.values { answer.done.signal() }
     }
 
     private var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 
-    private func follow(_ endpoint: DaemonConnection.Endpoint, handler: (Event) -> Void) throws {
-        let connection = try DaemonConnection(port: endpoint.port)
+    private func follow(_ endpoint: DaemonConnection.Endpoint) throws {
+        let connection = try DaemonConnection(endpoint)
         lock.lock()
         self.connection = connection
         let stoppedEarly = stopped
         lock.unlock()
         if stoppedEarly { return }
-        try Self.attach(connection, token: endpoint.token, approves: true)
-        while true {
-            if let event = Self.event(try connection.receive()) { handler(event) }
+        let snapshot = try connection.subscribe(channel: channel)
+        try draft.insert(snapshot[":streams"], handler)
+        let state = try snapshot[":state"]?.record()
+        for descriptor in state?[":interactions"]?.list ?? [] { try offer(descriptor) }
+        while !isStopped {
+            switch try connection.next() {
+            case .event(":transcript", let data):
+                try draft.apply(data, handler)
+            case .event(":work-finished", _):
+                draft.settle(handler)
+            case .event(":interaction-opened", let data), .event(":interaction-updated", let data):
+                try offer(data)
+            case .event(":interaction-settled", let data):
+                let fields = try data.record()
+                guard let offer = offers.first(where: {
+                    $0.interaction == fields[":id"]?.string && $0.revision == fields[":revision"]?.unsigned
+                }) else { continue }
+                // Native settlements omit the choice. Wait for our own receipt
+                // before attributing it to this client.
+                lock.lock()
+                let answering = answers.values.contains { $0.approval.id == offer.id }
+                lock.unlock()
+                if !answering { dismiss(offer.id) }
+            case .event:
+                break
+            case .reply(let id, let result):
+                try reply(id, result: try result.record())
+            case .rejected(let id, let code):
+                guard code == ":conflict" || (code == ":invalid-arguments" && details[id] == nil) else {
+                    throw BridgeError.invalid("The world refused an interaction request.")
+                }
+                try reply(id, result: nil)
+            }
         }
     }
 
-    private static func attach(_ connection: DaemonConnection, token: String, approves: Bool) throws {
-        try connection.send(request(token: token, approves: approves))
-        try connection.setReceiveTimeout(seconds: 10)
-        let greeting = try connection.receive()
-        guard greeting.hasPrefix("(:ATTACHED") else {
-            let reason = (try? ManagementForm.parse(Data(greeting.utf8))).flatMap { DaemonConnection.value($0, ":MESSAGE")?.string }
-            throw BridgeError.invalid("The channel refused the connection: " + (reason ?? "no reason given"))
+    // MARK: Streamed assistant messages
+
+    struct Draft {
+        private var id: ManagementForm?
+        private var offset: UInt64 = 0
+
+        mutating func insert(_ records: ManagementForm?, _ emit: (Event) -> Void) throws {
+            for row in records?.list ?? [] {
+                let record = try row.record()
+                guard record[":kind"] == .atom(":message"), let data = try record[":data"]?.record(),
+                      data[":active-p"] == .atom("t"), data[":role"] == .atom(":assistant"),
+                      let key = record[":id"], !key.isNull, let text = data[":text"]?.string else { continue }
+                settle(emit)
+                id = key
+                offset = data[":start"]?.unsigned ?? 0
+                try advance(text)
+                if !text.isEmpty { emit(.delta(text)) }
+            }
         }
-        try connection.setReceiveTimeout(seconds: 0)
+
+        mutating func apply(_ data: ManagementForm, _ emit: (Event) -> Void) throws {
+            let fields = try data.record()
+            switch fields[":op"] {
+            case .atom(":insert"):
+                try insert(fields[":records"], emit)
+            case .atom(":append"):
+                guard let id, fields[":id"] == id else { return }
+                guard fields[":offset"]?.unsigned == offset, let text = fields[":text"]?.string else {
+                    throw BridgeError.invalid("Assistant stream offset mismatch.")
+                }
+                try advance(text)
+                if !text.isEmpty { emit(.delta(text)) }
+            case .atom(":replace"):
+                guard let id, fields[":remove-ids"]?.list?.contains(id) == true else { return }
+                for stream in fields[":streams"]?.list ?? [] {
+                    let link = try stream.record()
+                    if link[":id"] == id, link[":more-p"] == .atom("t") { return }
+                }
+                settle(emit)
+            default:
+                break
+            }
+        }
+
+        private mutating func advance(_ text: String) throws {
+            let (next, overflow) = offset.addingReportingOverflow(UInt64(text.unicodeScalars.count))
+            guard !overflow else { throw BridgeError.invalid("Invalid assistant stream offset.") }
+            offset = next
+        }
+
+        mutating func settle(_ emit: (Event) -> Void) {
+            guard id != nil else { return }
+            id = nil
+            emit(.settled)
+        }
     }
 
-    static func request(token: String, approves: Bool = true) -> String {
-        DaemonConnection.request(token: token, operation: "client",
-                                 arguments: "(:name \"autolith-bridge\" :approves-p \(approves ? "t" : "nil") :evaluates-p nil)")
+    // MARK: Approval interactions
+
+    private func offer(_ descriptor: ManagementForm) throws {
+        let fields = try descriptor.record()
+        guard fields[":kind"] == .atom(":approval") else { return }
+        guard let interaction = fields[":id"]?.string, (1...1024).contains(interaction.utf8.count),
+              let revision = fields[":revision"]?.unsigned, revision > 0,
+              let content = try fields[":content"]?.record(), let kind = content[":kind"]?.atom,
+              try fields[":actions"]?.list?.contains(where: { try $0.record()[":id"] == .atom(":choose") }) == true,
+              let choices = content[":choices"]?.list, (1...16).contains(choices.count) else {
+            throw BridgeError.invalid("Invalid approval descriptor.")
+        }
+        let options = try choices.map { choice -> Approval.Option in
+            let row = try choice.record()
+            guard let value = row[":id"]?.string, (1...64).contains(value.utf8.count) else {
+                throw BridgeError.invalid("Invalid approval choice.")
+            }
+            return .init(value: value, description: row[":description"]?.string ?? "")
+        }
+        guard Set(options.map(\.value)).count == options.count else { throw BridgeError.invalid("Duplicate approval choice.") }
+        if let prior = offers.first(where: { $0.interaction == interaction }) {
+            guard revision > prior.revision else { return }
+            dismiss(prior.id)
+        }
+        let approval = Approval(interaction: interaction, revision: revision, kind: String(kind.dropFirst()),
+                                title: fields[":title"]?.string ?? "", entry: content[":entry"]?.string ?? "",
+                                options: options, needsDetail: fields[":detail-available-p"] == .atom("t"))
+        offers.append(approval)
+        if approval.needsDetail {
+            // The descriptor contains a preview. Commands and external tools
+            // include the exact command or complete argument JSON in :entry.
+            lock.lock(); defer { lock.unlock() }
+            guard let connection, !stopped else { return }
+            let id = try connection.interaction(id: interaction, revision: revision, entryOnly: content[":entry"]?.string != nil)
+            details[id] = approval.id
+        }
+        presentNext()
     }
 
-    /// Records can be megabytes of printed data; only their leading keywords are read.
-    static func event(_ packet: String) -> Event? {
-        if packet.hasPrefix("(:TEXT ") {
-            guard let form = try? ManagementForm.parse(Data(packet.utf8)),
-                  let delta = DaemonConnection.value(form, ":DELTA")?.string, !delta.isEmpty else { return nil }
-            return .delta(delta)
-        }
-        if packet.hasPrefix("(:RECORD :RECORD (:PROVIDER-ITEM ") || packet.hasPrefix("(:WORK-FINISHED ") {
-            return .settled
-        }
-        if packet.hasPrefix("(:APPROVAL ") {
-            return (try? ManagementForm.parse(Data(packet.utf8))).flatMap(approval).map(Event.approval)
-        }
-        if packet.hasPrefix("(:APPROVAL-SETTLED ") {
-            guard let form = try? ManagementForm.parse(Data(packet.utf8)),
-                  let id = DaemonConnection.value(form, ":ID")?.string else { return nil }
-            return .approvalSettled(id: id, value: DaemonConnection.value(form, ":VALUE")?.string ?? "")
-        }
-        return nil
+    private func presentNext() {
+        guard visibleID == nil, let offer = offers.first, !offer.needsDetail else { return }
+        approvals.publish(offer, on: self)
+        visibleID = offer.id
+        handler(.approval(offer))
     }
 
-    static func approval(_ form: ManagementForm) -> Approval? {
-        guard let id = DaemonConnection.value(form, ":ID")?.string, !id.isEmpty,
-              let options = DaemonConnection.value(form, ":OPTIONS")?.list, !options.isEmpty else { return nil }
-        var kind = ""
-        if case .atom(let name)? = DaemonConnection.value(form, ":KIND") {
-            kind = name.hasPrefix(":") ? String(name.dropFirst()).lowercased() : name.lowercased()
+    private func dismiss(_ id: String, value: String = "") {
+        offers.removeAll { $0.id == id }
+        if visibleID == id {
+            approvals.dismiss(id)
+            visibleID = nil
+            handler(.approvalSettled(id: id, value: value))
         }
-        // Each option is a bare property list, without a leading keyword naming a packet.
-        func field(_ option: ManagementForm, _ key: String) -> ManagementForm? {
-            DaemonConnection.value(.list([.atom(":OPTION")] + (option.list ?? [])), key)
-        }
-        let choices = options.compactMap { option -> Approval.Option? in
-            guard let value = field(option, ":VALUE")?.string, !value.isEmpty else { return nil }
-            return Approval.Option(value: value, description: field(option, ":DESCRIPTION")?.string ?? "")
-        }
-        guard choices.count == options.count else { return nil }
-        return Approval(id: id, kind: kind,
-                        title: DaemonConnection.value(form, ":TITLE")?.string ?? "",
-                        entry: DaemonConnection.value(form, ":ENTRY")?.string ?? "",
-                        options: choices)
+        presentNext()
     }
 
-    // MARK: Answering
-
-    static func answerPacket(id: Int, approval: String, value: String) -> String {
-        "(:answer :id \(id) :approval \(ManagementForm.quote(approval)) :value \(ManagementForm.quote(value)))"
+    private func reply(_ id: UInt64, result: ManagementForm.Fields?) throws {
+        if let key = details.removeValue(forKey: id) {
+            guard let index = offers.firstIndex(where: { $0.id == key }) else { return }
+            guard let result else { dismiss(key); return }
+            guard result[":interaction-id"]?.string == offers[index].interaction,
+                  result[":revision"]?.unsigned == offers[index].revision,
+                  result[":start"]?.unsigned == 0, let text = result[":text"]?.string,
+                  result[":end"]?.unsigned == UInt64(text.unicodeScalars.count) else {
+                throw BridgeError.invalid("Invalid approval detail.")
+            }
+            if result[":next"]?.isNull == true, result[":end"] == result[":length"], text.utf8.count <= 16_384 {
+                offers[index].entry = text
+            } else {
+                // Existing app versions display at most 16 KiB. Never allow
+                // approval of a command or tool call the app would truncate.
+                offers[index].entry = "This request is too long to review here. Review it in the terminal."
+                offers[index].options.removeAll { $0.value != "deny" }
+                guard !offers[index].options.isEmpty else { throw BridgeError.invalid("Approval exceeds the app display limit.") }
+            }
+            offers[index].needsDetail = false
+            presentNext()
+            return
+        }
+        lock.lock()
+        let answer = answers.removeValue(forKey: id)
+        lock.unlock()
+        guard let answer else { throw BridgeError.invalid("Unexpected world reply.") }
+        defer { answer.done.signal() }
+        if let result {
+            guard result[":interaction-id"]?.string == answer.approval.interaction,
+                  result[":revision"]?.unsigned == answer.approval.revision,
+                  result[":status"] == .atom(":accepted") else {
+                throw BridgeError.invalid("Invalid approval receipt.")
+            }
+        }
+        dismiss(answer.approval.id, value: result == nil ? "" : answer.value)
+        answer.accepted = result != nil
     }
 
-    /// Answers APPROVAL in the channel at ENDPOINT over a short connection of its own, which
-    /// does not approve and so never holds an approval open. Returns whether the answer won:
-    /// false when the approval was already settled or does not offer VALUE.
-    static func answer(endpoint: DaemonConnection.Endpoint, approval: String, value: String) throws -> Bool {
-        let connection = try DaemonConnection(port: endpoint.port)
-        defer { connection.shutdown() }
-        try attach(connection, token: endpoint.token, approves: false)
-        try connection.setReceiveTimeout(seconds: 10)
-        try connection.send(answerPacket(id: 1, approval: approval, value: value))
-        let deadline = Date().addingTimeInterval(10)
-        while Date() < deadline {
-            let packet = try connection.receive()
-            guard packet.hasPrefix("(:REPLY "), let form = try? ManagementForm.parse(Data(packet.utf8)),
-                  case .atom("1")? = DaemonConnection.value(form, ":ID") else { continue }
-            if let error = DaemonConnection.value(form, ":ERROR")?.string { throw BridgeError.invalid(error) }
-            guard case .atom(let accepted)? = DaemonConnection.value(form, ":ACCEPTED-P") else { return false }
-            return accepted.uppercased() == "T"
+    /// Only the HTTP worker waits. The reader continues to deliver events
+    /// while the world considers this exact answer.
+    fileprivate func answer(_ approval: Approval, value: String, context: BackendRequestContext) throws -> Bool {
+        let answer = Answer(approval, value)
+        do {
+            lock.lock(); defer { lock.unlock() }
+            guard !stopped, let connection else { return false }
+            try context.check()
+            let id = try connection.interaction(id: approval.interaction, revision: approval.revision, value: value)
+            answers[id] = answer
+        } catch {
+            stop()
+            throw error
         }
-        throw BridgeError.invalid("The channel did not answer in time.")
+        guard answer.done.wait(timeout: min(context.deadline, .now() + 10)) == .success,
+              let accepted = answer.accepted else {
+            stop()
+            throw BridgeError.invalid("The answer could not be confirmed. Check the session before retrying.")
+        }
+        return accepted
     }
 }

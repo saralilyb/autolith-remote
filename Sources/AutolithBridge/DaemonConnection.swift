@@ -6,42 +6,96 @@ import Darwin
 import Glibc
 #endif
 
-/// One TCP connection to a loopback endpoint of the world: the world itself or one of
-/// its channels. A frame is a decimal character count, a newline and a printed packet;
-/// the count is in Unicode characters, as SBCL counts them.
+/// Native world packets use a keyword followed by a property list. Nested
+/// records omit the leading keyword. Validate each entire record before use.
+extension ManagementForm {
+    typealias Fields = [String: ManagementForm]
+
+    var atom: String? { if case .atom(let value) = self { return value }; return nil }
+    var unsigned: UInt64? { atom.flatMap(UInt64.init) }
+    var isNull: Bool { self == .atom("nil") || self == .list([]) }
+
+    func record(packet: Bool = false) throws -> Fields {
+        guard let items = list, !packet || items.first?.atom?.first == ":",
+              items.count % 2 == (packet ? 1 : 0) else {
+            throw BridgeError.invalid("Invalid world record.")
+        }
+        var fields = Fields()
+        for index in stride(from: packet ? 1 : 0, to: items.count, by: 2) {
+            guard let key = items[index].atom, key.first == ":", fields[key] == nil else {
+                throw BridgeError.invalid("Invalid or repeated world field.")
+            }
+            fields[key] = items[index + 1]
+        }
+        return fields
+    }
+
+    /// Preserve numbers in opaque fields without evaluating Lisp syntax.
+    static func isWorldAtom(_ atom: String) -> Bool {
+        if atom.hasPrefix(":") {
+            return atom.utf8.count > 1 && atom.utf8.dropFirst().allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45
+            }
+        }
+        if atom.lowercased() == "nil" || atom.lowercased() == "t" { return true }
+        if atom.utf8.allSatisfy({ (48...57).contains($0) }) { return true }
+        return atom.range(of: #"^[+-]?[0-9]+(?:/\+?0*[1-9][0-9]*|(?:\.[0-9]*)?(?:[eEsSfFdDlL][+-]?[0-9]+)?)$"#,
+                          options: .regularExpression) != nil
+    }
+}
+
+/// One native v2 subscription per loopback connection. The feed and
+/// individual channel followers can be disconnected independently.
 final class DaemonConnection: @unchecked Sendable {
     struct Endpoint: Equatable {
         let port: UInt16
-        let token: String
+        let serverID: String
     }
 
-    /// The world's own packet limit.
-    static let maximumPacketCharacters = 8 * 1024 * 1024
+    enum Packet {
+        case event(String, ManagementForm)
+        case reply(UInt64, ManagementForm)
+        case rejected(UInt64, String)
+    }
+
+    private let endpoint: Endpoint
+    private var channel: String?
+    private var epoch = ""
+    private var cursor: UInt64 = 0
+    private var operationScope = ""
+    private var operationCounter: UInt64 = 0
+    private var requestID: UInt64 = 2
+    private var ready = false
 
     private let descriptor: Int32
     private var buffer: [UInt8] = []
     private var start = 0
 
-    init(port: UInt16) throws {
+    init(_ endpoint: Endpoint) throws {
+        self.endpoint = endpoint
         #if canImport(Darwin)
         descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         #else
         descriptor = Glibc.socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
         #endif
         guard descriptor >= 0 else { throw BridgeError.invalid("Cannot create a world socket.") }
-        guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
-            close(descriptor); throw BridgeError.invalid("Cannot configure a world socket.")
+        // A stalled peer must not hold the channel's writer lock indefinitely.
+        var timeout = timeval()
+        timeout.tv_sec = 2
+        guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
+              setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            throw BridgeError.invalid("Cannot configure a world socket.")
         }
         var address = sockaddr_in()
         #if canImport(Darwin)
         var enabled: Int32 = 1
         guard setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-            close(descriptor); throw BridgeError.invalid("Cannot configure a world socket.")
+            throw BridgeError.invalid("Cannot configure a world socket.")
         }
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         #endif
         address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = port.bigEndian
+        address.sin_port = endpoint.port.bigEndian
         address.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
         let descriptor = self.descriptor
         let result = withUnsafePointer(to: &address) { pointer in
@@ -54,11 +108,12 @@ final class DaemonConnection: @unchecked Sendable {
             }
         }
         guard result == 0 else {
-            close(descriptor); throw BridgeError.invalid("Cannot connect to the world.")
+            throw BridgeError.invalid("Cannot connect to the world.")
         }
     }
 
-    deinit { close(descriptor) }
+    // Swift also runs deinit when the fully initialized socket fails to connect.
+    deinit { if descriptor >= 0 { close(descriptor) } }
 
     /// Ends the connection from any thread; a blocked `receive` then fails.
     func shutdown() {
@@ -69,7 +124,7 @@ final class DaemonConnection: @unchecked Sendable {
         #endif
     }
 
-    func setReceiveTimeout(seconds: Int) throws {
+    private func setReceiveTimeout(seconds: Int) throws {
         var timeout = timeval()
         timeout.tv_sec = seconds
         guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
@@ -77,47 +132,26 @@ final class DaemonConnection: @unchecked Sendable {
         }
     }
 
-    func send(_ payload: String) throws {
-        try write(Self.frame(payload))
-    }
-
     static func frame(_ payload: String) -> Data {
-        Data("\(payload.unicodeScalars.count)\n\(payload)".utf8)
+        var size = UInt32(payload.utf8.count).bigEndian
+        var data = withUnsafeBytes(of: &size) { Data($0) }
+        data.append(contentsOf: payload.utf8)
+        return data
     }
 
-    /// The next packet's printed text.
-    func receive() throws -> String {
-        // Indices into the buffer must stay valid while one packet is read, so compact only here.
+    /// The wire limit is UInt32.max. Reject packets larger than the bridge's
+    /// parser can consume before allocating space for their payloads.
+    private func receive() throws -> ManagementForm {
         if start == buffer.count { buffer.removeAll(keepingCapacity: true); start = 0 }
         else if start > 65_536 { buffer.removeFirst(start); start = 0 }
-        var newline = buffer[start...].firstIndex(of: 10)
-        while newline == nil {
-            guard buffer.count - start < 9 else { throw BridgeError.invalid("Invalid world frame header.") }
-            try fill()
-            newline = buffer[start...].firstIndex(of: 10)
-        }
-        let header = buffer[start..<newline!]
-        guard !header.isEmpty, header.count <= 8, header.allSatisfy({ (48...57).contains($0) }),
-              let characters = Int(String(decoding: header, as: UTF8.self)),
-              characters > 0, characters <= Self.maximumPacketCharacters else {
-            throw BridgeError.invalid("Invalid world frame header.")
-        }
-        let first = newline! + 1
-        var end = first, remaining = characters
-        while remaining > 0 {
-            while end >= buffer.count { try fill() }
-            let lead = buffer[end]
-            let width = lead < 0x80 ? 1 : lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 0
-            guard width > 0 else { throw BridgeError.invalid("World packets must be UTF-8.") }
-            while end + width > buffer.count { try fill() }
-            end += width
-            remaining -= 1
-        }
-        guard let text = String(bytes: buffer[first..<end], encoding: .utf8) else {
-            throw BridgeError.invalid("World packets must be UTF-8.")
-        }
-        start = end
-        return text
+        while buffer.count - start < 4 { try fill() }
+        let count = buffer[start..<(start + 4)].reduce(0) { ($0 << 8) | Int($1) }
+        guard (1...33_554_432).contains(count) else { throw BridgeError.invalid("Invalid world frame length.") }
+        start += 4
+        let end = start + count
+        while end > buffer.count { try fill() }
+        defer { start = end }
+        return try ManagementForm.parse(Data(buffer[start..<end]), world: true)
     }
 
     private func fill() throws {
@@ -148,60 +182,110 @@ final class DaemonConnection: @unchecked Sendable {
         }
     }
 
-    // MARK: Packets
-
-    /// A world-terminal request; ARGUMENTS is printed property-list source.
-    static func request(token: String, operation: String, arguments: String) -> String {
-        "(:world-terminal-request :version 1 :token \(ManagementForm.quote(token)) :operation :\(operation) :arguments \(arguments))"
-    }
-
-    /// The packet's leading keyword, upper-cased as SBCL prints it.
-    static func head(_ form: ManagementForm) -> String? {
-        guard case .atom(let name)? = form.list?.first else { return nil }
-        return name.uppercased()
-    }
-
-    /// The value after KEY in a keyword packet, compared without case.
-    static func value(_ form: ManagementForm, _ key: String) -> ManagementForm? {
-        guard let values = form.list, values.count % 2 == 1 else { return nil }
-        for index in stride(from: 1, to: values.count, by: 2) {
-            if case .atom(let name) = values[index], name.uppercased() == key { return values[index + 1] }
+    /// Never open a stopped channel just to watch it. Omitting :incarnation
+    /// subscribes to the current host or fails if there isn't one.
+    func subscribe(channel: String? = nil) throws -> ManagementForm.Fields {
+        try setReceiveTimeout(seconds: 10)
+        let capabilities = channel == nil ? "nil" : "(:approvals)"
+        try write(Self.frame("(:hello :id 1 :versions (2) :capabilities \(capabilities))"))
+        let hello = try result(1)
+        guard hello[":version"] == .atom("2"), hello[":server-id"]?.string == endpoint.serverID,
+              let scope = hello[":operation-scope"]?.string, (1...1024).contains(scope.utf8.count),
+              let counter = hello[":operation-counter"]?.unsigned,
+              channel == nil || hello[":capabilities"]?.list?.contains(.atom(":approvals")) == true else {
+            throw BridgeError.invalid("The world identity, version or capabilities did not match.")
         }
-        return nil
-    }
-
-    // MARK: Endpoint records
-
-    /// `<state-root>/world/endpoints/world.sexp` names the world's endpoint, and
-    /// `<state-root>/world/endpoints/channels/<id>.sexp` each running channel's.
-    static func worldRecord(stateRoot: URL) -> URL {
-        stateRoot.appendingPathComponent("world/endpoints/world.sexp")
-    }
-
-    static func channelRecord(stateRoot: URL, channel: String) -> URL? {
-        guard (1...64).contains(channel.utf8.count),
-              channel.utf8.allSatisfy({ isalnum(Int32($0)) != 0 || $0 == UInt8(ascii: "-") || $0 == UInt8(ascii: "_") }) else {
-            return nil
+        self.channel = channel
+        operationScope = scope
+        operationCounter = counter
+        let options: String
+        if let channel {
+            options = ":channel-id \(ManagementForm.quote(channel)) :approves-p t "
+                + ":topics (:transcript :work-finished :interaction-opened :interaction-updated :interaction-settled)"
+        } else {
+            options = ":topics (:world-changed)"
         }
-        return stateRoot.appendingPathComponent("world/endpoints/channels/\(channel).sexp")
+        try write(Self.frame("(:subscribe :id 2 :subscription-id \"1\" \(options))"))
+        let cut = try result(2)
+        guard cut[":status"] == .atom(":fresh"), let epoch = cut[":epoch"]?.string, !epoch.isEmpty,
+              let cursor = cut[":cursor"]?.unsigned, let snapshot = try cut[":snapshot"]?.record() else {
+            throw BridgeError.invalid("Invalid world subscription snapshot.")
+        }
+        self.epoch = epoch
+        self.cursor = cursor
+        guard case .event(":subscription-ready", _) = try next() else {
+            throw BridgeError.invalid("World subscription did not become ready.")
+        }
+        ready = true
+        try setReceiveTimeout(seconds: 0)
+        return snapshot
     }
 
-    static func endpoint(record: URL) throws -> Endpoint {
-        try endpoint(ManagementForm.parse(PrivateFile.readSecret(at: record, maximumBytes: 4096)))
+    private func result(_ expected: UInt64) throws -> ManagementForm.Fields {
+        guard case .reply(let id, let result) = try next(), id == expected else {
+            throw BridgeError.invalid("The world refused the subscription.")
+        }
+        return try result.record()
     }
 
-    /// Accepts only a loopback record whose serving process is alive and ours to signal.
-    static func endpoint(_ form: ManagementForm, processAlive: (Int32) -> Bool = { kill($0, 0) == 0 }) throws -> Endpoint {
-        guard head(form) == ":LOCALGROUP-ENDPOINT",
-              case .atom(let portText)? = value(form, ":PORT"), let port = UInt16(portText), port > 0,
-              value(form, ":ADDRESS")?.string == "127.0.0.1",
-              let token = value(form, ":TOKEN")?.string, (16...512).contains(token.utf8.count),
-              token.utf8.allSatisfy({ $0 < 0x80 && isalnum(Int32($0)) != 0 }) else {
-            throw BridgeError.invalid("The world endpoint record is not a loopback endpoint with a token.")
+    /// The channel follower serializes writers. Allocate both counters in
+    /// wire order, and never replay a mutation after a disconnect.
+    func interaction(id: String, revision: UInt64, value: String? = nil, entryOnly: Bool = false) throws -> UInt64 {
+        guard let channel, ready, requestID < UInt64.max, operationCounter < UInt64.max else {
+            throw BridgeError.invalid("The world subscription is unavailable.")
         }
-        guard case .atom(let pidText)? = value(form, ":PID"), let pid = Int32(pidText), pid > 0, processAlive(pid) else {
-            throw BridgeError.invalid("The world endpoint record names no running world.")
+        requestID += 1
+        let fields = ":id \(requestID) :channel-id \(ManagementForm.quote(channel)) :subscription-id \"1\" "
+            + ":interaction-id \(ManagementForm.quote(id)) :revision \(revision)"
+        if let value {
+            operationCounter += 1
+            let operation = ManagementForm.quote("\(operationScope):\(operationCounter)")
+            let choice = ManagementForm.quote(value)
+            try write(Self.frame("(:answer-interaction \(fields) :operation-id \(operation) :action :choose :value \(choice))"))
+        } else {
+            try write(Self.frame("(:interaction-detail \(fields) :limit 16384 :entry-only-p \(entryOnly ? "t" : "nil"))"))
         }
-        return Endpoint(port: port, token: token)
+        return requestID
+    }
+
+    /// Only the reader thread consumes responses, including replies that
+    /// arrive between channel events. Reject stale or misrouted packets.
+    func next() throws -> Packet {
+        while true {
+            let form = try receive()
+            let fields = try form.record(packet: true)
+            switch form.list?.first?.atom {
+            case ":reply":
+                guard let id = fields[":id"]?.unsigned, id > 0,
+                      (fields[":result"] == nil) != (fields[":error"] == nil) else {
+                    throw BridgeError.invalid("Invalid world reply.")
+                }
+                if let result = fields[":result"] { return .reply(id, result) }
+                guard let code = try fields[":error"]?.record()[":code"]?.atom else {
+                    throw BridgeError.invalid("Invalid world error.")
+                }
+                return .rejected(id, code)
+            case ":event":
+                guard fields[":subscription-id"] == .string("1"), fields[":channel-id"] == channel.map(ManagementForm.string),
+                      fields[":epoch"] == .string(epoch), let position = fields[":cursor"]?.unsigned,
+                      let topic = fields[":topic"]?.atom, topic.first == ":", let data = fields[":data"] else {
+                    throw BridgeError.invalid("Invalid world event route.")
+                }
+                if topic == ":subscription-closed" { throw BridgeError.invalid("The world closed the subscription.") }
+                if ready {
+                    guard topic != ":subscription-ready", position > cursor else {
+                        throw BridgeError.invalid("Out-of-order world event.")
+                    }
+                } else {
+                    guard topic == ":subscription-ready", position == cursor, data.isNull else {
+                        throw BridgeError.invalid("Invalid world subscription boundary.")
+                    }
+                }
+                cursor = position
+                return .event(topic, data)
+            default:
+                continue
+            }
+        }
     }
 }

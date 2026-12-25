@@ -67,7 +67,6 @@ if let changes = managedBackend.changes {
     changes.observe(atMostEvery: 3, on: DispatchQueue(label: "autolith.notification-changes")) {
         Task { await alertService.pollOnce(); await pushService.pollOnce() }
     }
-    changes.start()
 }
 
 let photoDirectory = URL(fileURLWithPath: tokenPath).deletingLastPathComponent().appendingPathComponent("uploads")
@@ -167,10 +166,7 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
                   (1...256).contains(approval.utf8.count), (1...64).contains(value.utf8.count) else {
                 throw BridgeError.invalid("An answer names the session, the approval and the choice.")
             }
-            guard managedBackend.usesWorld, let endpoint = managedBackend.channelEndpoint(id) else {
-                throw BridgeError.invalid("This session is not running.")
-            }
-            let accepted = try ChannelTextFollower.answer(endpoint: endpoint, approval: approval, value: value)
+            let accepted = try managedBackend.approvals.answer(channel: id, id: approval, value: value, context: context)
             return try JSONSerialization.data(withJSONObject: ["ok": true, "accepted": accepted])
         }
         if object["operation"] as? String == "activity-register" {
@@ -272,7 +268,7 @@ final class Client {
                         self.finished = true
                         let stream = EventStream(connection: self.connection, queue: queue, backend: backend,
                                                  changes: managedBackend.changes,
-                                                 channelEndpoint: managedBackend.usesWorld ? { managedBackend.channelEndpoint($0) } : nil,
+                                                 approvals: managedBackend.approvals,
                                                  receiptRevision: { messageService.outbox.revision }) { streamSlots.signal() }
                         self.stream = stream
                         let remainder = Data(self.data.dropFirst(upgrade.consumedBytes))
@@ -323,7 +319,7 @@ final class Client {
 }
 // Serialize startup and shutdown. The bridge never stops the world server.
 let lifecycle = DispatchQueue(label: "autolith.bridge.lifecycle")
-let startupContext = BackendRequestContext(deadline: .now() + 30)
+let startupContext = managedBackend.startupContext()
 let shutdownSignals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
@@ -339,6 +335,9 @@ catch {
     fputs("Cannot start management RPC companion: \(error.localizedDescription)\n", stderr)
     exit(69)
 }
+// A cold startup can hold the management slot for minutes. Only start the
+// observer once the world is ready, so it does not back off during startup.
+managedBackend.changes?.start()
 var admission = ConnectionAdmission()
 var clients: [UUID: Client] = [:]
 do {
