@@ -8,15 +8,17 @@ Send `Authorization: Bearer <companion-token>` on both endpoints. The bridge aut
 
 Send one text message within ten seconds of the upgrade:
 
-\```json
+```json
 {"operation":"subscribe","id":"session-id"}
-\```
+```
 
 Each socket watches one session. Open a new socket to change sessions. The session ID must be nonempty and at most 1,024 UTF-8 bytes. Optional `epoch` must be a string; optional `after` must be an integer from 0 through 9007199254740991. These cursors are validated but ignored: each subscription starts with a fresh epoch and current state.
 
 The bridge requests only the selected session's status and transcript source description. Replay segment identities, sizes, nanosecond modification/change times, and live local-operation context determine the source revision without reading message history. For backend installation and gateway configuration, see [README.md](README.md#companion-bridge).
 
-The bridge follows the world server's change feed, the read-only `:watch-world` subscription Autolith's own sidebar uses. It finds the world's loopback port and token in `<state-root>/world/endpoints/world.sexp` on each connection and reconnects with delays bounded at 30 seconds. A change notice, or a change in the bridge's outbox, starts a request at once; requests start at most once a second and never overlap, and a slow refresh runs every 30 seconds. While the feed is unavailable, or with an explicit management REPL, the bridge requests every two seconds instead.
+The bridge asks the authenticated management connection for the world's loopback address and server ID. It checks that ID in the native protocol v2 handshake before subscribing to `:world-changed`. Each native frame starts with a four-byte big-endian UTF-8 byte count. The bridge limits incoming frames to 32 MiB.
+
+A change notice or an outbox change triggers a snapshot request. Requests start at most once a second, never overlap and refresh at least every 30 seconds. If the feed goes down, the bridge polls every two seconds and reconnects with a backoff of up to 30 seconds. With an explicit management REPL, the bridge uses polling alone.
 
 ## Snapshots
 
@@ -26,19 +28,24 @@ Fetch conversation history separately through RPC.
 
 ## Streamed text
 
-Once the app has its first snapshot and while the session's channel runs, the bridge also attaches to it as a structured client that answers approvals but evaluates and presents nothing (`:approves-p t`), using the channel's loopback port and token from `<state-root>/world/endpoints/channels/<id>.sexp`. It forwards the assistant's `(:text :delta ...)` packets as events whose payload `event` has `role: "assistant"` and a draft `id`:
+After sending the first snapshot of a running session, the bridge subscribes to the channel on its own connection to the same world. Watching a saved session does not start it. The bridge reads the initial active assistant stream and follows `:transcript` inserts, appends and replacements by record ID. It checks Unicode character offsets and keeps a draft open across partial replacements. It forwards only assistant text as events whose payload `event` has `role: "assistant"` and a draft `id`:
 
 - `kind: "draft"` starts a draft row with `text`.
 - `kind: "draft-append"` appends `text` to the row with that `id`.
 - `kind: "draft-end"` marks it complete, once the text is a durable record or the channel's work finished.
 
-Pieces are sent at most every 100 ms and a draft stops growing at 256 KiB. The app keeps a completed draft below the transcript until the transcript shows a message beginning with the same text, or for 20 seconds. A channel that is not running, or that drops the stream, is tried again after 5 seconds. Clients that ignore unknown kinds see only snapshots.
+Pieces are sent at most every 100 ms and a draft stops growing at 256 KiB. The app keeps a completed draft below the transcript until the transcript shows a message beginning with the same text, or for 20 seconds. The bridge retries a dropped stream after 5 seconds. It waits for a running status before following a stopped channel. Clients that ignore unknown kinds see only snapshots.
 
 ## Approvals
 
-While that client is attached, a session in ask mode asks before running a command or an unsandboxed tool call instead of classifying it on its own. Each request arrives as an event of `kind: "approval"` whose payload `approval` has an `id`, a `kind` such as `command` or `external-tool`, a `title`, an `entry` describing the request, and `options`, each with a `value` and a `description` (for a command: `auto`, `once`, `always`, `sandbox` when available, `full` and `deny`). `kind: "approval-settled"` carries the `id` and the chosen `value`, empty when the request was dismissed, and follows whichever answer won: from the app, a terminal on the computer or another client.
+The channel subscription negotiates `:approvals` and watches all three interaction topics. It requests neither Lisp evaluation nor debugger access. In ask mode, the app can answer command and external tool requests while this subscription is attached.
 
-Answer with RPC, `{"operation": "approval-answer", "id": SESSION, "approval": ID, "value": VALUE}`. The bridge sends it over a short connection of its own and replies `{"ok": true, "accepted": BOOL}`; `accepted` is false when the request was already settled or does not offer that value. When the stream's client detaches, for example because the app went to the background, the channel stops waiting on it: a request nobody else can answer is refused, and the app receives `approval-settled` with an empty value. `capabilities` reports `approvals: true` when the bridge can do this.
+Each `approval` event carries `payload.approval` with an opaque `id`, a `kind` such as `command` or `external-tool`, a `title`, an `entry` describing the request and `options` with a `value` and `description`. The bridge reads the original request for the exact revision before offering a choice. If that request exceeds the app's 16 KiB display limit, only refusal is available. Review the full request in the terminal.
+
+Answer with `{"operation": "approval-answer", "id": SESSION, "approval": ID, "value": VALUE}` over RPC. The bridge sends the choice once on the same native subscription, using the original interaction ID and revision. It replies `{"ok": true, "accepted": BOOL}`. A stale ID, another session's ID, an unavailable choice or a competing answer returns false. If delivery cannot be confirmed, check the session before trying anything further.
+
+An `approval-settled` event carries the opaque `id` and the app's confirmed `value`. The value is empty when another client answered, the request changed or the subscription ended. Autolith stops waiting on a detached client and refuses a pending request when no eligible client remains. The capabilities response includes `approvals: true` when using the world server.
+
 A missing session or backend failure produces an error and closes the connection. Error text is bounded to 4,096 characters.
 
 ## Limits and lifecycle
@@ -49,4 +56,4 @@ The bridge sends pings every 15 seconds and closes connections whose last matchi
 
 ## Validation
 
-Run `swift test`. Event-stream tests cover subscription validation, authentication and Origin rejection, upgrade-byte handoff, successive polling snapshots with a stable epoch, independent stream admission, HTTP connection reuse, the world change feed's endpoint record, request frame, notices and refusal, and the channel text stream's character-counted frames and packets. Client tests cover revision-based invalidation, replacement snapshots, sequence gaps and epoch changes, compatibility events, activity bounds, and drafts.
+Run `swift test`. Event-stream tests cover subscription validation, authentication and Origin rejection, upgrade-byte handoff, snapshot polling, independent stream admission and HTTP connection reuse. Native tests cover handshake identity, frame boundaries, event routing, initial snapshots, UTF-8 streaming, replacement packets, stale revisions, display limits and competing approvals. Client tests cover revision-based invalidation, replacement snapshots, sequence gaps, epoch changes, compatibility events, activity bounds and drafts.

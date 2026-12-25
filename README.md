@@ -4,7 +4,7 @@ A native SwiftUI client for Autolith on your computer, with iPad sidebar navigat
 
 ## Quick start
 
-On the backend host, install Autolith 0.72 or later (verified with 0.73.2) and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
+On the backend host, install Autolith 0.79.2 (the tested version) and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
 
 ### 1. Build the bridge
 
@@ -14,7 +14,9 @@ With a Swift toolchain (Xcode or the Command Line Tools on macOS):
 swift build -c release
 ```
 
-With Nix, `nix profile add github:chakanysystems/autolith-remote#autolith-bridge` installs the same bridge.
+When upgrading, deploy `.build/release/autolith-bridge` and its matching `AutolithCompanion_AutolithBridge.bundle` together on macOS. Restart the bridge and keep the existing phone token. Older builds use a retired channel protocol and can fail the world identity check even with a healthy management REPL.
+
+With Nix, `nix profile add .#autolith-bridge` installs the bridge from this checkout.
 
 ### 2. Start it
 
@@ -60,13 +62,13 @@ Connect Tailscale on the computer and iPad. In the app, enter your computer's Ta
 
 Run the bridge on macOS 14+ or Linux with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run Autolith on the same host. Building needs a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries; Nix is optional.
 
-Since 0.72, Autolith runs every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600. A missing config directory is created with mode 0700; an existing one keeps its mode. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
+Autolith runs every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600. A missing config directory is created with mode 0700; an existing one keeps its mode. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
 
 Follow the [quick start](#quick-start) for pairing. When copying a SwiftPM build, include `AutolithCompanion_AutolithBridge.bundle` on macOS or `AutolithCompanion_AutolithBridge.resources` on Linux beside the executable.
 
-At startup, the bridge checks the management REPL. If the socket is absent or refuses connections, it runs `autolith start` once and waits up to 30 seconds for an authenticated connection before opening the HTTP listener. Authentication and protocol failures are reported without starting a world. The world runs in its own session, so the bridge never stops it: Ctrl-C, SIGTERM, or SIGHUP stops only the bridge, and sessions keep running. Restarting the bridge reconnects to the same sessions.
+At startup, the bridge checks the management REPL. If the socket is absent or refuses connections, it runs `autolith start` once and allows up to five minutes for initial startup, including a machine-specific image build after an update. Explicit management endpoints keep their 30-second startup limit. The HTTP listener opens after authentication. Authentication and protocol failures are reported without starting a world. The world runs in its own session, so the bridge never stops it: Ctrl-C, SIGTERM, or SIGHUP stops only the bridge, and sessions keep running. Restarting the bridge reconnects to the same sessions.
 
-If the world stops later, for example after `autolith update`, the next request finds the socket absent or refused, runs `autolith start` again (at most once every 15 seconds), and retries once the world answers. A world restarted by `(update)` is picked up on the next request.
+If the world stops later, for example after `autolith update`, the next request finds the socket absent or refused, runs `autolith start` again (at most once every 15 seconds), and retries once the world answers. The background change feed reconnects to a replacement world without starting one on its own.
 
 Run `tailscale serve --bg http://127.0.0.1:4318`. Keep the existing HTTPS address and companion token in the phone app.
 
@@ -76,7 +78,7 @@ Set both `AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET` and `AUTOLITH_MANAGEMENT_REPL_TO
 
 Management RPC evaluates trusted Lisp with the host user's privileges. Keep its token on the host and separate from the phone-facing token. The world's management REPL has fixed limits: 10 seconds per evaluation and 256 KiB each for source and printed output. Requests whose Lisp form would exceed the source limit are rejected before sending. Transcripts arrive in pages below the output limit, oldest first after the requested cursor, and the bridge joins them. A full read keeps the newest 6 MiB and marks the reply `truncated`; an incremental read that reaches that size stops with `more`. Message text longer than 12,000 characters and tool text longer than 2,000 are cut and marked `clipped`.
 
-Live status and durable transcripts refresh when the world announces a change: the bridge follows the world's read-only change feed (`:watch-world`, as Autolith's sidebar does) and polls every two seconds only while that feed is unavailable. Response notifications and Live Activity pushes also check again within three seconds of a change. While the app watches a running session, the bridge also listens to that channel as a structured client and streams the assistant's reply text as it arrives (see [WEBSOCKET.md](WEBSOCKET.md#streamed-text)); nothing is installed in Autolith. The bridge does not automatically stop idle sessions. Stop remains available explicitly in the app, and saved history remains available for Resume.
+The bridge obtains the world's loopback port and server ID through the authenticated management REPL. It verifies the ID during the native v2 handshake, then subscribes to world changes. Status and transcripts refresh on changes and fall back to polling every two seconds while the feed is unavailable. Response notifications and Live Activity pushes also check again within three seconds of a change. While the app watches a running session, the bridge also listens to that channel as a structured client and streams the assistant's reply text as it arrives (see [WEBSOCKET.md](WEBSOCKET.md#streamed-text)); nothing is installed in Autolith. The bridge does not automatically stop idle sessions. Stop remains available explicitly in the app, and saved history remains available for Resume.
 
 The companion binds only `127.0.0.1:4318`. Tailscale Serve supplies private tailnet HTTPS; the companion additionally checks a bearer token. Anyone with both network access and the token can control sessions as the host user. Store provider credentials on the backend host. Rotate the companion token by replacing its file and restarting the companion, then updating the mobile client.
 
@@ -120,15 +122,19 @@ Apple unified logging exposes timing records under subsystem `com.lambda-symboli
 
 Sessions are grouped by project folder by default, with full paths to distinguish folders sharing a name. Tap a section's disclosure arrow to collapse or expand it. Folders and conversations are ordered by most recent saved activity, newest first. Use the sidebar's Organize sessions menu to switch to All sessions; the choice is saved. Search matches titles and workspace paths and temporarily expands matching folders.
 
-To permanently delete a saved conversation, stop its session first, then swipe left or long-press its sidebar row and choose Delete. Confirming removes its saved history and private attachments from the computer, keeping workspace files. Active conversations cannot be deleted, including if another client resumes one before deletion completes.
+To permanently delete a saved conversation, stop its session first, then swipe left or long-press its sidebar row and choose Delete. Confirming removes its saved history and private attachments from the computer, keeping workspace files. Autolith refuses deletion if another client resumes the conversation or if deletion would also remove any descendant channels.
 
 The sidebar shows running sessions, including ones started from the computer terminal, and saved conversations marked Stopped when no host is running. Autolith closes a channel after 30 idle minutes (`:channel-idle-minutes`) when nothing runs in it and no terminal shows it. Its transcript remains readable, and sending a message to it, or tapping Wake, serves the channel again with its saved permission mode and then delivers the message. Sending a message also resumes a paused session and steers an active session. Stop requests graceful shutdown and preserves the saved conversation.
 
+A `resume` request with an explicit `permissions` value requires a matching mode. Siri and delayed messages request Ask when resuming a stopped conversation. If it uses a different mode, review its permissions in Autolith before retrying. Waking a conversation from the app keeps its saved mode.
+
 Sessions are channels of the world server. They need no terminal attachment, and a disconnected iPad does not stop them.
 
-New sessions select a computer workspace and permission mode. **Ask** asks before protected commands run: the app shows an approval card while the session is open on it, and a terminal on the computer can answer too. **Automatic** uses Autolith's existing permission classifier for unattended work. The session menu can switch between these modes.
+New sessions select a computer workspace and permission mode. In **Ask**, a protected command opens an approval card while you have the session open. Tap the preview to read the full request in a scrollable view. If the request exceeds the app's 16 KiB limit, you can deny it in the app or review it in a terminal. A terminal on the computer can also answer. **Automatic** uses Autolith's existing permission classifier for unattended work. The session menu can switch between these modes.
 
-Conversation updates show durable messages and tool events, refreshed within about a second of a change while the app is active. The reply being written appears below them as it streams and gives way to the durable message. Reasoning and tool output stream only as durable events, and terminal-only interactive pickers are not transported. In-memory drafts survive changing the selected session. Failed sends keep the draft; mutations are never automatically retried. After a timeout, refresh before retrying, as the computer may have accepted the operation.
+Sending a command acknowledges that the channel accepted it. Check the session status for the resulting model, effort or permission mode. A stopped session uses the resident agent's last saved selection when available.
+
+Conversation updates use Autolith's public message text and operation summaries, omitting private automatic prompts. They show durable messages and tool events, refreshed within about a second of a change while the app is active. The reply being written appears below them as it streams and gives way to the durable message. Reasoning and tool output stream only as durable events, and terminal-only interactive pickers are not transported. In-memory drafts survive changing the selected session. Failed sends keep the draft; mutations are never automatically retried. After a timeout, refresh before retrying, as the computer may have accepted the operation.
 
 ## Verification
 
@@ -137,7 +143,7 @@ swift test
 xcodebuild -project Autolith.xcodeproj -scheme Autolith -sdk iphonesimulator -configuration Debug -derivedDataPath /tmp/autolith-ipad-derived CODE_SIGNING_ALLOWED=NO build
 ```
 
-The harness has no companion-specific changes. To run the transport integration test against a live management endpoint, set `AUTOLITH_TEST_MANAGEMENT_SOCKET` and `AUTOLITH_TEST_MANAGEMENT_TOKEN` when running `swift test`. Test Siri routing, notifications, and Live Activities on a compatible physical device with the companion running.
+To exercise the bundled Lisp against a disposable world, run `AUTOLITH_TEST_EXECUTABLE=/absolute/path/to/autolith swift test --force-resolved-versions`. This starts and stops a separate world with temporary home and XDG directories. It needs no provider credentials. To run the transport integration test against an existing management endpoint, set `AUTOLITH_TEST_MANAGEMENT_SOCKET` and `AUTOLITH_TEST_MANAGEMENT_TOKEN` when running `swift test`. Test Siri routing, notifications, and Live Activities on a compatible physical device with the companion running.
 
 ## Native controls
 

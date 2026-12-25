@@ -110,12 +110,27 @@ final class ManagedBackendTests: XCTestCase {
         environment["AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE"] = server.tokenPath
         let managed = try ManagedBackend(environment: environment)
         XCTAssertFalse(managed.usesWorld)
+        XCTAssertEqual(managed.startupContext().remaining, 30, accuracy: 1)
         XCTAssertEqual(managed.socketPath, server.path)
         XCTAssertEqual(managed.tokenPath, server.tokenPath)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("c").path))
         try managed.start(timeout: 3)
         wait(for: [complete], timeout: 5)
         XCTAssertEqual(launches(in: directory), [])
+    }
+
+    func testOnlyInitialWorldStartupAllowsForColdImageBuilds() throws {
+        let directory = try directory()
+        let managed = try ManagedBackend(environment: worldEnvironment(in: directory))
+        var attempts = 0
+        try managed.start { _, context in
+            attempts += 1
+            XCTAssertGreaterThan(context.remaining, 240)
+            XCTAssertLessThanOrEqual(context.remaining, 300)
+            if attempts == 1 { throw Self.unavailable }
+        }
+        XCTAssertEqual(launches(in: directory), ["arg=start"])
+        XCTAssertEqual(BackendRequestContext().remaining, 60, accuracy: 1)
     }
 
     func testReachableWorldIsNotStarted() throws {

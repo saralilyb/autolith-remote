@@ -30,8 +30,8 @@ final class EventStream {
     private var lastPoll: UInt64 = 0
     private var recheckScheduled = false
     private var lastSnapshot: Data?
-    /// Finds a running channel's endpoint, or nil; without it no text is streamed.
-    private let channelEndpoint: ((String) -> DaemonConnection.Endpoint?)?
+    private let approvals: ApprovalRoutes?
+    private var channelRunning = false
     private var follower: ChannelTextFollower?
     private var lastFollowAttempt: UInt64?
     /// The assistant text streaming now, sent to the app as a draft row until it is a durable record.
@@ -45,11 +45,11 @@ final class EventStream {
     private var pendingApproval: String?
 
     init(connection: BridgeConnection, queue: DispatchQueue, backend: BackendPool, changes: WorldChangeFeed? = nil,
-         channelEndpoint: ((String) -> DaemonConnection.Endpoint?)? = nil,
+         approvals: ApprovalRoutes? = nil,
          receiptRevision: @escaping () -> String = { "" }, onClose: @escaping () -> Void) {
         self.connection = connection; self.queue = queue; self.backend = backend; self.onClose = onClose
         self.changes = changes
-        self.channelEndpoint = channelEndpoint
+        self.approvals = approvals
         self.receiptRevision = receiptRevision
     }
 
@@ -237,6 +237,8 @@ final class EventStream {
             } else {
                 guard let status = object["status"] as? [String: Any], status["id"] as? String == sessionID,
                       object["activity"] is [[String: Any]] else { fail("Invalid backend snapshot."); return }
+                channelRunning = status["state"] as? String != "stopped"
+                if !channelRunning { follower?.stop() }
             }
             epoch = nextEpoch
             sequence = nextSequence
@@ -293,12 +295,11 @@ final class EventStream {
 
     /// Attaches once the app has its first snapshot, so every approval asked from then on reaches it.
     private func followIfNeeded() {
-        guard follower == nil, receivedEnvelope, let channelEndpoint else { return }
+        guard follower == nil, receivedEnvelope, channelRunning, let approvals, let endpoint = changes?.connectedEndpoint else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if let lastFollowAttempt, TimeInterval(now - lastFollowAttempt) / 1e9 < Self.followRetryInterval { return }
         lastFollowAttempt = now
-        guard let endpoint = channelEndpoint(sessionID) else { return }
-        follower = ChannelTextFollower(endpoint: endpoint, handler: { [weak self] event in
+        follower = ChannelTextFollower(endpoint: endpoint, channel: sessionID, approvals: approvals, handler: { [weak self] event in
             self?.queue.async { [weak self] in self?.receiveText(event) }
         }, finished: { [weak self] in
             self?.queue.async { [weak self] in
@@ -322,8 +323,16 @@ final class EventStream {
                 draftBytes = 0
             }
             guard draftBytes < Self.draftLimit else { return }
-            draftBytes += text.utf8.count
-            pendingDraft += text
+            let remaining = Self.draftLimit - draftBytes
+            if text.utf8.count <= remaining {
+                pendingDraft += text
+                draftBytes += text.utf8.count
+            } else {
+                var bytes = text.utf8.prefix(remaining)
+                while String(bytes: bytes, encoding: .utf8) == nil { bytes = bytes.dropLast() }
+                pendingDraft += String(decoding: bytes, as: UTF8.self)
+                draftBytes = Self.draftLimit
+            }
             if !draftFlushScheduled {
                 draftFlushScheduled = true
                 queue.asyncAfter(deadline: .now() + Self.draftInterval) { [weak self] in

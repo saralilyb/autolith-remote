@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import BridgeCore
 import ClientCore
@@ -40,6 +41,23 @@ final class BackendPool: @unchecked Sendable {
         }
     }
 
+    /// Ask the authenticated world for its own verified native endpoint. Keep
+    /// locator credentials out of the bridge. Idle observers never start a world.
+    func worldEndpoint() throws -> DaemonConnection.Endpoint {
+        let context = BackendRequestContext(deadline: .now() + 10)
+        let source = try render(["operation": "identity"])
+        return try withConnection(context: context, relaunch: false) { connection in
+            let response = try exchange(source, connection: connection, context: context)
+            guard response["host"] as? String == "127.0.0.1",
+                  let id = response["id"] as? String, !id.isEmpty,
+                  let port = response["port"] as? NSNumber, CFGetTypeID(port) == CFNumberGetTypeID(),
+                  let number = UInt16(exactly: port), number > 0 else {
+                throw BridgeError.invalid("The world did not identify a loopback endpoint.")
+            }
+            return DaemonConnection.Endpoint(port: number, serverID: id)
+        }
+    }
+
     func call(_ request: Data, deadline: DispatchTime) throws -> Data {
         try call(request, context: BackendRequestContext(deadline: deadline))
     }
@@ -71,6 +89,7 @@ final class BackendPool: @unchecked Sendable {
             let data = try perform(JSONSerialization.data(withJSONObject: request), context: context)
             guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any], reply["error"] == nil else { return data }
             let events = reply["events"] as? [[String: Any]] ?? []
+            if reply["truncated"] as? Bool == true { truncated = true }
             pages.append((events, data.count)); bytes += data.count
             guard reply["more"] as? Bool == true else { break }
             guard let last = (events.last?["id"] as? String).flatMap(Int.init), last > after else {
@@ -147,13 +166,14 @@ final class BackendPool: @unchecked Sendable {
         lock.lock(); listSnapshot = nil; lock.unlock()
     }
 
-    private func withConnection<T>(context: BackendRequestContext, operation: (ManagementRPC) throws -> T) throws -> T {
+    private func withConnection<T>(context: BackendRequestContext, relaunch: Bool = true,
+                                   operation: (ManagementRPC) throws -> T) throws -> T {
         try acquire(slot, context: context)
         defer { slot.signal() }
         do { return try operation(connection) }
         catch is ManagementUnavailable {
             // Nothing was sent: the socket was absent or refused the connection.
-            guard let startUnavailableWorld else { throw BridgeError.invalid("The Autolith world server is not running.") }
+            guard relaunch, let startUnavailableWorld else { throw BridgeError.invalid("The Autolith world server is not running.") }
             try startUnavailableWorld(context)
             while true {
                 do { return try operation(connection) }

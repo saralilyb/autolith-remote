@@ -5,20 +5,47 @@ struct ApprovalCard: View {
     let approval: SessionApproval
     let answering: Bool
     let answer: (String) -> Void
-    @State private var expanded = false
+    @State private var reviewing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(approval.heading, systemImage: "hand.raised.fill")
                 .font(.subheadline.weight(.semibold))
             if let entry = approval.entry, !entry.isEmpty {
-                Text(entry)
-                    .font(.system(.footnote, design: .monospaced))
-                    .lineLimit(expanded ? nil : 4)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                // Keep long commands out of the fixed-height composer bar.
+                Button { reviewing = true } label: {
+                    HStack(alignment: .top) {
+                        Text(verbatim: entry)
+                            .font(.system(.footnote, design: .monospaced))
+                            .lineLimit(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                     .contentShape(Rectangle())
-                    .onTapGesture { expanded.toggle() }
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Shows the full request")
+                .sheet(isPresented: $reviewing) {
+                    NavigationStack {
+                        ScrollView {
+                            Text(verbatim: entry)
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding()
+                        }
+                        .navigationTitle("Full request")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { reviewing = false }
+                            }
+                        }
+                    }
+                }
+                .onChange(of: approval.id) { reviewing = false }
             }
             HStack(spacing: 8) {
                 if let primary = approval.primary {

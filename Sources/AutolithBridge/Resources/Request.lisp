@@ -1,8 +1,10 @@
 ;; Evaluated as one lexical form through the world server's authenticated
-;; management REPL (verified against Autolith 0.72.2 and 0.73.2). Sessions are the person's
-;; channels in that world. No definitions or observer hooks are installed.
+;; management REPL. The server owns the live channel catalogue and submissions
+;; use the native protocol. No definitions or observer hooks are installed.
 (let* ((request (json-decode __REQUEST_JSON__))
-       (configuration (configuration-create :defer-provider-validation-p t))
+       (server (or (world-server-local (configuration-create :defer-provider-validation-p t))
+                   (error 'configuration-error :message "No local Autolith world server.")))
+       (configuration (world-server-configuration server))
        ;; The endpoint prints at most 256 KiB. One transcript page stays well
        ;; below that, measured as printed (see PRINTED-SIZE).
        (transcript-budget 200000)
@@ -23,16 +25,11 @@
                (t "")))
        (unix-time (time)
          (when (typep time '(integer 2208988800)) (- time 2208988800)))
-       (world-entry ()
-         (or (world-client-entry configuration)
-             (fail "The Autolith world server is not running.")))
-       (world-call (operation &optional arguments)
-         (rest (world-terminal-query-record (world-entry) operation arguments)))
-       (channel-call (identifier operation)
-         (rest (world-terminal-query-record
-                (world-terminal--find-record configuration identifier) operation)))
+       (world-call (operation fields)
+         (world-server-request server operation fields))
        (live-statuses ()
-         (world-channel-statuses configuration))
+         ;; Without SERVER the remote catalogue omits live permission and activity fields.
+         (world-channel-statuses configuration :server server))
        (live-status (identifier)
          (find identifier (live-statuses)
                :key (lambda (status) (getf status :session-id)) :test #'equal))
@@ -45,46 +42,67 @@
        (updated-at (identifier)
          (let ((active (active-pathname identifier)))
            (or (and active (unix-time (file-write-date active))) 0)))
-       (efforts (model)
-         (coerce (configuration--reasoning-efforts-for (or model "")) 'vector))
+       (model-id (model provider)
+         ;; Match the picker's qualified IDs, including providers that offer
+         ;; the same model with different reasoning efforts.
+         (or (ignore-errors
+               (multiple-value-bind (name registration)
+                   (provider-resolve-model model :provider provider)
+                 (and registration (provider-model-selection-id name registration))))
+             model ""))
+       (efforts (model provider)
+         (coerce (ignore-errors (configuration--reasoning-efforts-for model provider))
+                 'vector))
        (live-json (fields)
-         (let ((model (or (getf fields :model) "")))
-           (json-object "id" (getf fields :session-id)
-                        "pid" (getf fields :pid)
+         (let* ((identifier (getf fields :session-id))
+                (application (hosted-application identifier))
+                (provider (and application (config :model-provider (application-configuration application))))
+                (model (getf fields :model)))
+           (json-object "id" identifier
+                        "pid" (current-process-id)
                         "title" (or (getf fields :conversation-title) "New session")
                         "state" (keyword-text (getf fields :state))
                         "workspace" (or (getf fields :cwd) "")
-                        "model" model
+                        "model" (model-id model provider)
                         "effort" (getf fields :reasoning-effort)
-                        "supportedEfforts" (efforts model)
+                        "supportedEfforts" (efforts model provider)
                         "permissions" (keyword-text (getf fields :permission-mode))
                         "queued" (or (getf fields :queued-input-count) 0)
                         "jobs" (or (getf fields :job-live-count) 0))))
-       (stopped-json (identifier &optional channel)
+       (saved-permission-mode (identifier fields)
+         ;; Follow application startup when no launch override is supplied.
+         (when (getf fields :created-at)
+           (or (permissions-channel-mode configuration
+                                         (conversation-pathname-for-id configuration identifier)
+                                         (getf fields :created-at))
+               (world-server-permission-mode server))))
+       (stopped-json (identifier world &optional (channel (world-channel-find world identifier)))
          (let ((fields (header identifier)))
            (when (or fields channel)
-             (let ((model (or (getf fields :model) "")))
+             ;; A segment header predates any model changes in that segment.
+             ;; Autolith updates the resident agent when a selection changes.
+             (let* ((agent (and channel
+                                (find ':agent (world-channel-residents world identifier)
+                                      :key #'participant-kind)))
+                    (settings (and agent (participant-settings agent)))
+                    (selection (if (getf settings :model) settings fields))
+                    (model (getf selection :model))
+                    (provider (getf selection :model-provider)))
                (json-object "id" identifier
-                            "title" (or (getf fields :title)
-                                        (and channel (channel-title channel))
+                            "title" (or (and channel (channel-title channel))
+                                        (getf fields :title)
                                         "Saved session")
                             "state" "stopped"
                             "workspace" (or (getf fields :directory) "")
-                            "model" model
-                            "effort" (getf fields :reasoning-effort)
-                            "supportedEfforts" (efforts model)
-                             ;; The mode the channel resumes with: its saved one, else Ask.
-                             "permissions" (keyword-text
-                                            (or (ignore-errors
-                                                 (permissions-channel-mode
-                                                  configuration
-                                                  (conversation-pathname-for-id configuration identifier)
-                                                  (getf fields :created-at)))
-                                                ':ask))
-                             "queued" 0 "jobs" 0)))))
-       (status-json (identifier &optional channel)
+                            "model" (model-id model provider)
+                            "effort" (getf selection :reasoning-effort)
+                            "supportedEfforts" (efforts model provider)
+                            "permissions" (keyword-text (saved-permission-mode identifier fields))
+                            "queued" 0 "jobs" 0)))))
+       (status-json (identifier)
          (let ((live (live-status identifier)))
-           (if live (live-json live) (stopped-json identifier channel))))
+           (if live (live-json live)
+               (stopped-json identifier (world-load configuration)))))
        (person-channels (world)
          (let* ((person (world-human-participant world))
                 (owner (and person (participant-identifier person))))
@@ -101,7 +119,7 @@
                             for fields = (find identifier live
                                                :key (lambda (status) (getf status :session-id))
                                                :test #'equal)
-                            for session = (if fields (live-json fields) (stopped-json identifier channel))
+                            for session = (if fields (live-json fields) (stopped-json identifier world channel))
                             when session
                               do (setf (gethash "updatedAt" session) (updated-at identifier))
                               and collect session)))
@@ -151,12 +169,21 @@ per quote or backslash when printed as a Lisp string, and a separator."
            (+ (length (sb-ext:string-to-octets json :external-format :utf-8))
               (count-if (lambda (character) (member character '(#\" #\\))) json)
               1)))
-       (shown-record-p (projected)
-         (member (first projected) '(:message :assistant :tool-call :tool-result :user-operation :error)))
-       (conversation (identifier)
-         (unless (active-pathname identifier)
-           (fail "Conversation no longer exists."))
-         (conversation-replay-load configuration identifier))
+       (visible-record (identifier record)
+         (case (first record)
+           (:message
+            ;; The native projection hides private automatic input and uses
+            ;; only public summaries for job notices and operation envelopes.
+            (let* ((public (application-transcript--durable identifier record))
+                   (data (getf public :data)))
+              (when (getf data :text)
+                (list :message :seq (getf (rest record) :seq) :time (getf public :time)
+                      :role (or (getf data :role) (getf public :kind)) :content (getf data :text)))))
+           (:async-lisp-event nil)
+           (otherwise
+            (let ((event (conversation-replay-project-record record)))
+              (when (member (first event) '(:assistant :tool-call :tool-result :user-operation :error))
+                event)))))
        (transcript-source ()
          (let* ((identifier (required "id"))
                 (active (active-pathname identifier))
@@ -169,127 +196,153 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                       (conversation-storage-pathnames
                                        (conversation-pathname-for-id configuration identifier))))
                             'vector)
-            "context" (coerce (mapcar (lambda (operation)
-                                       (format nil "~D:~(~A~)" (getf (rest operation) :seq)
-                                               (getf (rest operation) :status)))
-                                     (pending-operations identifier))
-                             'vector))))
+            ;; Until the first prompt all operations can share a sequence and
+            ;; status. Include their contents in the cache revision, even when
+            ;; the bounded in-memory operation list has reached its maximum.
+            "context" (map 'vector #'operation-digest (pending-operations identifier)))))
+       (operation-digest (operation)
+         (fact-source-text-digest (prin1-to-string operation)))
        (pending-operations (identifier)
-         ;; Before its first prompt persists, a channel keeps Lisp results only
-         ;; in its host, as the terminal shows them.
          (let ((application (and (null (active-pathname identifier))
                                  (hosted-application identifier))))
            (and application
-                (ignore-errors
-                 (conversation-user-operation-snapshot (application-conversation application))))))
+                (conversation-user-operation-snapshot (application-conversation application)))))
+       (initial-operations (identifier active)
+         ;; Autolith moves the initial local operations into the first segment
+         ;; header when the channel becomes durable. Later headers repeat them.
+         (if active
+             (let* ((identity (conversation-pathname-for-id configuration identifier))
+                    (first (conversation-chunk-pathname identity 1)))
+               (when (probe-file first)
+                 (getf (rest (conversation-peek-header first)) :user-operation-records)))
+             (pending-operations identifier)))
        (transcript ()
          ;; One page: the oldest shown events after the cursor that fit the
          ;; budget. "more" asks the caller to continue after the last id.
-         (let ((identifier (required "id"))
-               (after (or (json-get request "after") 0))
-               (kept nil)
-               (size 0)
-               (more nil))
+         (let* ((identifier (required "id"))
+                (active (active-pathname identifier))
+                (after (or (json-get request "after") 0))
+                (initial nil)
+                (kept nil)
+                (size 0)
+                (truncated nil)
+                (more nil))
            (unless (typep after '(integer 0))
              (fail "after must be a nonnegative integer."))
-           ;; A channel that has not persisted its first message has no history yet.
-           (when (or (active-pathname identifier) (not (live-status identifier)))
+           (unless (or active (live-status identifier))
+             (fail "Conversation no longer exists."))
+           ;; Reserve at least half a page for durable, numerically cursored
+           ;; events. Each initial operation needs its own nonnumeric ID.
+           (when (zerop after)
+             (let ((seen (make-hash-table :test #'equal)))
+               (loop for operation in (reverse (initial-operations identifier active))
+                     for digest = (operation-digest operation)
+                     for occurrence = (incf (gethash digest seen 0))
+                     for event = (event-json operation)
+                     do (setf (gethash "id" event) (format nil "operation-~A-~D" digest occurrence))
+                        (let ((cost (printed-size event)))
+                          (when (> (+ size cost) (floor transcript-budget 2))
+                            (setf truncated t)
+                            (return))
+                          (incf size cost))
+                        (push event initial))))
+           (when active
              (block collect
-               (conversation-replay--map-records
-                (conversation identifier)
+               (conversation--map-storage-records
+                (conversation-pathname-for-id configuration identifier)
                 (lambda (record)
                   (when (> (or (getf (rest record) :seq) 0) after)
-                    (let ((projected (conversation-replay-project-record record)))
-                      (when (and projected (shown-record-p projected))
+                    (let ((projected (visible-record identifier record)))
+                      (when projected
                         (let* ((event (event-json projected))
                                (cost (printed-size event)))
-                          ;; A page always holds at least one event.
+                          ;; Escaped Unicode can make one message larger than
+                          ;; half a page. A page with more history must always
+                          ;; end on a numeric cursor, never a local operation.
+                          (unless kept
+                            (loop while (and initial (> (+ size cost) transcript-budget))
+                                  do (decf size (printed-size (pop initial)))
+                                     (setf truncated t)))
                           (when (and kept (> (+ size cost) transcript-budget))
                             (setf more t)
                             (return-from collect))
                           (incf size cost)
                           (push event kept)))))))))
-           ;; Unpersisted Lisp results: the newest that fit, after any history.
-           (when (zerop after)
-             (let ((pending nil))
-               (dolist (operation (reverse (pending-operations identifier)))
-                 (let ((event (event-json operation)))
-                   (setf (gethash "id" event)
-                         (format nil "operation-~D" (getf (rest operation) :seq)))
-                   (when (> (incf size (printed-size event)) transcript-budget)
-                     (return))
-                   (push event pending)))
-               (setf kept (revappend pending kept))))
-           (json-object "events" (coerce (nreverse kept) 'vector)
+           (json-object "events" (coerce (nconc initial (nreverse kept)) 'vector)
                         "more" (if more t :json-false)
+                        "truncated" (if truncated t :json-false)
                         "replaceEvents" (if (zerop after) t :json-false))))
        (some-application ()
-         ;; The evaluator thread has no application; borrow a channel's.
-         (dolist (thread (sb-thread:list-all-threads))
-           (let ((value (ignore-errors
-                         (sb-thread::symbol-value-in-thread '*active-application* thread nil))))
-             (when (typep value 'application) (return value)))))
+         (loop for host in (world-server--hosts server)
+               when (world-host-live-p host) return (world-host-application host)))
        (hosted-application (identifier)
-         (let* ((application (some-application))
-                (server (and application (application-world-server application)))
-                (host (and server
-                           (find identifier (world-server--hosts server)
-                                 :key #'world-host-channel :test #'equal))))
-           (and host (eq (world-host-health host) ':ready) (world-host-application host))))
+         (let ((host (world-server--find-host server identifier)))
+           (and host (world-host-live-p host) (world-host-application host))))
        (world-channel-p (identifier)
-          (let ((channel (ignore-errors (world-channel-find (world-load configuration) identifier))))
-            (and channel (equal (channel-identifier channel) identifier))))
+         (let ((channel (world-channel-find (world-load configuration) identifier)))
+           (and channel (equal (channel-identifier channel) identifier))))
+       (upload (subscription image)
+         ;; Upload chunks and submit on the same subscription before the bridge
+         ;; removes the temporary attachment. The protocol caps chunks at 2 MiB.
+         (with-open-file (input image :element-type '(unsigned-byte 8))
+           (let* ((size (file-length input))
+                  (bytes (make-array (min size (* 2 1024 1024)) :element-type '(unsigned-byte 8)))
+                  (resource nil))
+             (when (zerop size) (fail "The photo is empty."))
+             (loop for offset from 0 below size by (length bytes)
+                   for count = (min (length bytes) (- size offset))
+                   for end = (+ offset count)
+                   for more = (< end size)
+                   do (unless (and (= count (read-sequence bytes input :end count))
+                                   (or more (null (read-byte input nil nil))))
+                        (fail "The photo changed during upload."))
+                      (let* ((content (usb8-array-to-base64-string
+                                       (if (= count (length bytes)) bytes (subseq bytes 0 count))))
+                             (reply (apply #'channel-subscription-call subscription ':upload
+                                           :content content :more-p more
+                                           (if resource (list :resource-id resource :offset offset)
+                                               (list :name (file-namestring image)))))
+                             (id (getf reply :resource-id)))
+                        (unless (and (non-empty-string-p id) (or (null resource) (equal id resource))
+                                     (eql (getf reply :size) end) (eql (getf reply :more-p) more))
+                          (fail "The server did not accept the photo."))
+                        (setf resource id)))
+             resource)))
        (tell (identifier text images)
-         ;; IMAGES are local photo files the bridge wrote; Autolith copies them
-         ;; into its own store before this returns.
          (when (and (input-lisp-p text) (application-lisp-input-incomplete-p text))
            (fail "The Lisp form is incomplete. Finish it before sending."))
-         (when (and images (input-lisp-p text))
+         (when (and images (or (input-lisp-p text) (input-async-lisp-p text)))
            (fail "Photos go with a message, not with Lisp."))
-         (cond ((and images (world-channel-p identifier))
-                ;; WORLD-SERVER-TELL takes text only, so send the person's
-                ;; message with its photos as it would.
-                (let ((person (or (world-human-participant (world-load configuration))
-                                  (fail "No person is in the world yet."))))
-                  (world-message-send configuration
-                                      :sender  (participant-identifier person)
-                                      :channel identifier
-                                      :text    text
-                                      :images  images)))
-               ((world-channel-p identifier)
-                ;; WORLD-SERVER-TELL evaluates Lisp in the channel's host and
-                ;; delivers prose as the person's durable message.
-                (world-call ':tell (list :channel identifier :text text)))
-               (t
-                ;; A fresh channel enters the world store with its first message,
-                ;; so submit to its host as WORLD-SERVER-TELL does for Lisp. That
-                ;; also calls the input controller from another thread, the
-                ;; server's dispatch thread. Queued input names its images and
-                ;; reads them later, so copy the photos into Autolith's image
-                ;; store first, as WORLD-MESSAGE-SEND does.
-                (let ((application (or (hosted-application identifier)
-                                       (fail "The session is not running.")))
-                      (stored (mapcar (lambda (image)
-                                        (image-attachment-pathname
-                                         (image-input-prepare
-                                          (image-input-validate-pathname image)
-                                          (merge-pathnames "world/images/"
-                                                           (config :data-root configuration)))))
-                                      images)))
-                  (application-world-terminal-resume application)
-                  (application-input-controller--handle-submission
-                   (application-input-controller application)
-                   (if (input-lisp-p text)
-                       text
-                       (user-message-input-create :text text :image-pathnames stored))
-                   :interactive-p nil)))))
+         (unless (or (live-status identifier) (world-channel-p identifier))
+           (fail "Conversation no longer exists."))
+         ;; Use the same channel path for a new session and a saved one. A
+         ;; submission acknowledges admission only. Never retry after a loss.
+         (let ((connection (world-mux-connect (world-server-locator server))))
+           (unwind-protect
+                (let* ((opened (world-mux-call connection ':open :fields (list :channel identifier)))
+                       (subscription (make-instance 'channel-subscription
+                                                    :connection connection
+                                                    :identifier identifier
+                                                    :topics nil
+                                                    :fields (list :incarnation (getf opened :incarnation)))))
+                  (unless (equal identifier (getf opened :channel-id))
+                    (fail "The channel identity changed."))
+                  (unwind-protect
+                       (progn
+                         (channel-subscription-attach subscription)
+                         (channel-subscription-submit
+                          subscription text :steer-p t
+                          :uploads (loop for image in images collect (upload subscription image))))
+                    (channel-subscription-close subscription)))
+             (world-mux-close connection))))
        (configured-model-items ()
          ;; The model picker's offer: credentialed providers and the configured one.
          (let ((current (ignore-errors (configuration-model-registration configuration))))
            (loop for registration in (provider-registrations)
                  when (or (eq registration current)
-                          (eq (provider-credential-status configuration registration :refresh-p nil)
-                              ':available))
+                          (ignore-errors
+                            (eq (provider-credential-status configuration registration :refresh-p nil)
+                                ':available)))
                    append (loop for metadata in (provider-registration-models registration)
                                 collect (list :name (provider-model-selection-id
                                                      (provider-model-name metadata) registration)
@@ -332,10 +385,21 @@ per quote or backslash when printed as a Lisp string, and a separator."
                (fail "Invalid permission mode."))))
         (open-channel (resume-p)
           (if resume-p
-              ;; No mode: the channel's saved mode applies, else the world's default.
-              (let ((identifier (required "id")))
-                (unless (active-pathname identifier) (fail "Conversation no longer exists."))
-                (getf (world-call ':open (list :channel identifier)) :session-id))
+              ;; A requested mode on resume is a precondition. In particular,
+              ;; Siri sends Ask. Never overwrite saved authority to satisfy it.
+              (let* ((identifier (required "id"))
+                     (live (live-status identifier))
+                     (mode (and (json-get request "permissions") (permission-mode))))
+                (unless (or live (world-channel-p identifier))
+                  (fail "Conversation no longer exists."))
+                (when (and mode (not (eq mode (if live (getf live :permission-mode)
+                                                  (saved-permission-mode identifier (header identifier))))))
+                  (fail "The session has a different permission mode. Review it before resuming."))
+                (let ((resumed (getf (world-call ':resume (list :channel-id identifier)) :channel-id)))
+                  (unless (and (equal resumed identifier)
+                               (or (null mode) (eq mode (getf (live-status identifier) :permission-mode))))
+                    (fail "The session or its permission mode changed while resuming."))
+                  resumed))
               ;; An explicit launch mode is saved with the channel, so it survives
               ;; the channel closing when idle.
               (let ((mode (permission-mode))
@@ -345,16 +409,15 @@ per quote or backslash when printed as a Lisp string, and a separator."
                 (getf (world-call ':open (list :directory (namestring (truename directory))
                                                :new-p t :permission-mode mode
                                                :launch (list :permission-mode mode)))
-                      :session-id)))))
+                      :channel-id)))))
     (json-encode
      (handler-case
        (let ((operation (required "operation")))
          (cond
            ((string= operation "identity")
-            (let ((pid (getf (rest (rest (world-entry))) :pid)))
-              (unless (integerp pid)
-                (fail "The world endpoint record names no process."))
-              (json-object "id" (format nil "world-~D" pid))))
+            (let ((locator (world-server-locator server)))
+              (json-object "id" (getf locator :server-id)
+                           "host" (getf locator :host) "port" (getf locator :port))))
            ((string= operation "list") (json-object "sessions" (sessions)))
            ((string= operation "transcript") (transcript))
            ((string= operation "transcript-source") (transcript-source))
@@ -368,9 +431,10 @@ per quote or backslash when printed as a Lisp string, and a separator."
               ;; A session stopped before its first message never entered the
               ;; world store, so there is nothing left to remove.
               (when (world-channel-p identifier)
-                ;; Removal takes the channel's lease, so a host started after the
-                ;; check makes it fail rather than lose live work.
-                (channel-remove configuration (list identifier) :tool-name "autolith-bridge"))
+                ;; The app confirms one stopped conversation. Reject a changed
+                ;; scope or unconfirmed descendants under the removal lock.
+                (channel-remove configuration (list identifier)
+                                :expected-scope (list identifier) :tool-name "autolith-bridge"))
               (json-object "ok" t)))
            ((string= operation "tell")
             (let ((images (coerce (or (json-get request "images") #()) 'list))
@@ -381,11 +445,11 @@ per quote or backslash when printed as a Lisp string, and a separator."
               (tell (required "id") message images))
             (json-object "ok" t))
            ((string= operation "pause")
-            (channel-call (required "id") ':pause)
+            (world-call ':pause (list :channel-id (required "id")))
             (json-object "ok" t))
            ((member operation '("kill" "stop-idle") :test #'string=)
-            (world-call ':close (list :channel (required "id")
-                                      :unattached-only-p (string= operation "stop-idle")))
+            (world-call (if (string= operation "stop-idle") ':park ':close)
+                        (list :channel-id (required "id")))
             (json-object "ok" t))
            (t (fail "Unsupported companion operation."))))
        ;; Report failures as data; the endpoint would print the condition unreadably.

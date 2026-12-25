@@ -17,8 +17,7 @@ final class ManagedBackend {
     let usesWorld: Bool
     /// The world's change notices, when the bridge uses the world server; started by the caller.
     let changes: WorldChangeFeed?
-    /// Autolith's state directory, whose world/endpoints/ names the world's loopback endpoints.
-    let stateRoot: URL?
+    let approvals = ApprovalRoutes()
     private let environment: [String: String]
     private let launchLock = NSLock()
     private var lastLaunch = -TimeInterval.infinity
@@ -48,20 +47,11 @@ final class ManagedBackend {
         }
         backend = try BackendPool(socketPath: socketPath, tokenPath: tokenPath)
         if usesWorld {
-            let stateRoot = URL(fileURLWithPath: socketPath).deletingLastPathComponent().deletingLastPathComponent()
-            self.stateRoot = stateRoot
-            changes = WorldChangeFeed(record: DaemonConnection.worldRecord(stateRoot: stateRoot))
+            changes = WorldChangeFeed { [backend] in try backend.worldEndpoint() }
             backend.startUnavailableWorld = { [unowned self] context in try self.relaunchWorld(context: context) }
         } else {
-            stateRoot = nil
             changes = nil
         }
-    }
-
-    /// A running channel's structured-client endpoint, or nil.
-    func channelEndpoint(_ channel: String) -> DaemonConnection.Endpoint? {
-        guard let stateRoot, let record = DaemonConnection.channelRecord(stateRoot: stateRoot, channel: channel) else { return nil }
-        return try? DaemonConnection.endpoint(record: record)
     }
 
     /// `<state-root>/management/repl.sock` and `<config-root>/management-repl.token`,
@@ -101,10 +91,16 @@ final class ManagedBackend {
         bytes.resetBytes(in: 0..<bytes.count)
     }
 
-    func start(timeout: TimeInterval = 30,
+    /// Only initial startup can need several minutes to build machine-specific
+    /// images after an Autolith install or update. RPC deadlines remain separate.
+    func startupContext(timeout: TimeInterval? = nil) -> BackendRequestContext {
+        BackendRequestContext(deadline: .now() + (timeout ?? (usesWorld ? 300 : 30)))
+    }
+
+    func start(timeout: TimeInterval? = nil,
                context suppliedContext: BackendRequestContext? = nil,
                ready: (BackendPool, BackendRequestContext) throws -> Void = { try $0.checkConnection(context: $1) }) throws {
-        let context = suppliedContext ?? BackendRequestContext(deadline: .now() + timeout)
+        let context = suppliedContext ?? startupContext(timeout: timeout)
         if !usesWorld { try ready(backend, context); return }
         // Only an absent or refusing socket means no world runs. Authentication
         // and protocol failures are reported as they are, without a launch.
