@@ -4,7 +4,7 @@ A native SwiftUI client for Autolith on your computer, with iPad sidebar navigat
 
 ## Quick start
 
-On the backend host, install Autolith 0.79.2 (the tested version) and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
+On the backend host, install Autolith 0.80.0 (the tested version) and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
 
 ### 1. Build the bridge
 
