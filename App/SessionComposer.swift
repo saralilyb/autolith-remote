@@ -116,7 +116,11 @@ struct SessionComposer: View {
                     }
                     .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain)
                     .disabled(!session.isRunning || !connection.online || connection.isBusy(session.id))
-                    ComposerSendButton(lisp: lisp, busy: connection.isBusy(session.id), enabled: canSend) { send() }
+                    ComposerSendButton(lisp: lisp, busy: connection.isBusy(session.id), enabled: canSend) {
+                        // Hide the keyboard first: this commits pending autocorrection to the draft being sent.
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        send()
+                    }
                 }
             }
             if lisp {
